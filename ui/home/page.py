@@ -78,7 +78,7 @@ class HomePage(QWidget):
         self.actions = {}
         button = QPushButton('导入笔记')
         button.setIcon(tool_icon('import', '#2860d9'))
-        button.setToolTip('将 NTB / NOTE 复制到本机笔记库，再打开副本')
+        button.setToolTip('选择 NTB / NOTE 文件或文件夹导入笔记库；支持多选，文件夹保留两级分类')
         button.clicked.connect(import_note)
         self.actions['import'] = button
         top.addWidget(button)
@@ -112,7 +112,10 @@ class HomePage(QWidget):
             button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             button.setMinimumHeight(40)
             button.setToolTip(tip)
-            button.clicked.connect(callback)
+            # Qt may pass a checked bool. Diagnostic wrappers expose *args, so
+            # calling the callback through a zero-argument lambda is required;
+            # otherwise a plain create_new_note() receives an unexpected bool.
+            button.clicked.connect(lambda checked=False, cb=callback: cb())
             self.actions[key] = button
             actions.addWidget(button, 0, index)
             actions.setColumnStretch(index, 1)

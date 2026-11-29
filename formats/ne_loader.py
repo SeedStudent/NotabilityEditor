@@ -27,9 +27,11 @@ class PreparedNote:
     archive_path: str | None = None
     bundle_data: bytes | None = None
     render_index: object = None
+    lazy_ink: object = None
     page_access_pending: bool = False
     page_access_result: object = None
     compatibility_result: object = None
+    native_stroke_count: int | None = None
 
     def cleanup(self):
         if self.temp_dir:
@@ -150,8 +152,10 @@ def prepare_note(path, progress=lambda value, message: None, cancelled=lambda: F
                             pdfs.append(member)
             if len(pdfs) > 1:
                 raise ValueError('此笔记包含多个 PDF，当前版本尚不支持其页面映射')
+            bundle = archive.read('noteBundle')
+            lazy_ink = {}
             svg,w,h = formats.ne_ntb.make_svg(path, bool(pdfs),
-                                     progress=lambda done,total: report(int(done*35/max(1,total)), '正在解析笔迹和图片…'))
+                                     progress=lambda done,total: report(int(done*35/max(1,total)), '正在解析笔迹和图片…'), bundle=bundle, lazy_result=lazy_ink)
             pdf_path = None
             if pdfs:
                 temp_dir = tempfile.TemporaryDirectory(prefix='notabilityviewer-')
@@ -167,7 +171,9 @@ def prepare_note(path, progress=lambda value, message: None, cancelled=lambda: F
                         output.write(chunk)
                         copied += len(chunk)
             report(100,'文件已就绪')
-            result = PreparedNote(path,etree.tostring(svg),w,h,pdf_path,temp_dir,path,archive.read('noteBundle'))
+            result = PreparedNote(path,etree.tostring(svg),w,h,pdf_path,temp_dir,path,bundle)
+            result.lazy_ink = lazy_ink or None
+            result.native_stroke_count=int(svg.get('data-native-stroke-count','0'))
             result.compatibility_result = compatibility
             return result
     except BaseException:

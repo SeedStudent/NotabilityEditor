@@ -229,6 +229,15 @@ class PageSidebar(QDockWidget):
         self.list.doItemsLayout();self.invalidate()
 
     def attach(self,canvas):
+        old=getattr(self,'canvas',None)
+        if old is not None and hasattr(old,'inkPreviewChanged'):
+            try:old.inkPreviewChanged.disconnect(self.schedule_current_preview)
+            except (RuntimeError,TypeError):pass
+        if hasattr(self,'preview_timer'):self.preview_timer.stop()
+        else:
+            self.preview_timer=QTimer(self);self.preview_timer.setSingleShot(True)
+            self.preview_timer.setInterval(100)
+            self.preview_timer.timeout.connect(self.refresh_current_preview)
         tiles=getattr(self,'_tiles_connected',None)
         if tiles is not None:
             try:tiles.thumbnail_ready.disconnect(self.thumbnail_ready)
@@ -237,6 +246,8 @@ class PageSidebar(QDockWidget):
         self.set_batch_mode(False)
         self.clipboard=None;self.search.clear()
         self.canvas=canvas if hasattr(canvas,'page_count') else None
+        if self.canvas is not None and hasattr(self.canvas,'inkPreviewChanged'):
+            self.canvas.inkPreviewChanged.connect(self.schedule_current_preview)
         if (self.canvas and getattr(self.canvas,'page_edit_error','')
                 and getattr(self.owner,'prepared',None)
                 and getattr(self.owner.prepared,'bundle_data',None)):
@@ -459,6 +470,7 @@ class PageSidebar(QDockWidget):
         if name in ('copy','cut'):
             self.owner.statusBar().showMessage('已拷贝已知页面（含笔迹、图片和底页），可在其他已知页面前后粘贴')
     def invalidate(self,*,ink_change=False):
+        self.schedule_current_preview()
         pages=None
         core=getattr(getattr(self.canvas,'edits',None),'core',None)
         if core:
@@ -473,12 +485,78 @@ class PageSidebar(QDockWidget):
         if pages is not None:
             # Retain the previous icon until its replacement is ready. Debounce
             # rapid taps and leave every untouched page's thumbnail cached.
-            self.rendered.difference_update(pages);self.timer.start(300)
+            self.rendered.difference_update(pages)
+            if not self.timer.isActive():self.timer.start(100)
             return
         for page in self.rendered:
             item=self.list.item(page)
             if item:item.setIcon(QIcon())
         self.rendered.clear();self.timer.start(100)
+
+    def schedule_current_preview(self):
+        # Throttle rather than debounce: another pen sample must not postpone
+        # an already scheduled update indefinitely during continuous writing.
+        if (self.canvas is not None and self.isVisible()
+                and hasattr(self,'preview_timer') and not self.preview_timer.isActive()):
+            self.preview_timer.start()
+
+    def refresh_current_preview(self):
+        c=self.canvas;w=self.owner
+        if not c or not self.isVisible() or w.worker or w.saver:return
+        core=c.edits.core if hasattr(c.edits,'core') else c.edits
+        op=c.edits.pending
+        page=op['page'] if op else max(0,min(w.page.value()-1,c.page_count-1))
+        item=self.list.item(page)
+        if item is None or not self.list.visualItemRect(item).intersects(self.list.viewport().rect()):return
+        # Existing screen layers already preserve native images, z-order and
+        # committed ink. Reuse them instead of rebuilding the full page scene.
+        width,height=c.draw_sizes[page]
+        key=c.content_cache.key_for(c,page,QRectF(0,0,width,height),c.devicePixelRatioF())
+        pair=c.content_cache.entries.get(key)
+        if (pair is None or (op and op['kind']!='draw') or core.erasing_pages
+                or c.selectionMovingOnPage(page) or getattr(c,'_image_drag',None)
+                or getattr(c,'_image_resize_drag',None)):
+            if not self.timer.isActive():self.timer.start(50)
+            return
+        nw,nh=c.sizes[page]
+        factor=min(max(320,self.list.viewport().width()*2)/nw,800/nh)
+        size=QSize(max(1,round(nw*factor)),max(1,round(nh*factor)))
+        rasters=getattr(c,'pdf_rasters',None)
+        if rasters and c.pdf_pages[page] is not None:
+            pdf_key=(c.pdf_pages[page],size.width(),size.height())
+            if rasters.get(pdf_key) is None:
+                rasters.request_thumbnail(pdf_key)
+                if not self.timer.isActive():self.timer.start(80)
+                return
+        try:
+            image=c._render_page(page,size,background_only=True,allow_async=bool(rasters)).copy()
+            painter=QPainter(image);target=QRectF(image.rect())
+            try:
+                painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform,True)
+                painter.drawImage(target,pair[0])
+                if op and c.show_ink:
+                    painter.save()
+                    try:
+                        painter.setClipRect(target)
+                        sw,sh=c.editPageSize(page)
+                        painter.scale(size.width()/sw,size.height()/sh)
+                        c.content_cache.live.paint(painter,core.pending,c.ink_smoothing)
+                    finally:painter.restore()
+                painter.drawImage(target,pair[1])
+            finally:painter.end()
+            self.publish_thumbnail(page,image,complete=op is None)
+        except Exception as exc:diagnostic_exception('current page preview',exc)
+
+    def publish_thumbnail(self,page,image,*,complete=True):
+        item=self.list.item(page)
+        if item is None:return
+        pixmap=QPixmap.fromImage(image);icon=QIcon(pixmap);icon.addPixmap(pixmap,QIcon.Mode.Selected)
+        item.setIcon(icon)
+        if complete:self.rendered.add(page)
+        else:self.rendered.discard(page)
+        if len(self.rendered)>24:
+            old=max(self.rendered,key=lambda p:abs(p-page))
+            self.list.item(old).setIcon(QIcon());self.rendered.remove(old)
     def thumbnail_ready(self,page):
         if self.canvas and self.sender() is getattr(self.canvas,'view_tiles',None):self.timer.start(0)
 
@@ -493,7 +571,7 @@ class PageSidebar(QDockWidget):
         if tiles is not None and getattr(self,'_tiles_connected',None) is not tiles:
             self._tiles_connected=tiles
             tiles.thumbnail_ready.connect(self.thumbnail_ready)
-        for page in range(self.list.count()):
+        for page in self.visible_pages():
             item=self.list.item(page)
             if page in self.rendered or not self.list.visualItemRect(item).intersects(viewport):continue
             width,height=c.sizes[page];factor=min(max(320,self.list.viewport().width()*2)/width,800/height);size=QSize(max(1,round(width*factor)),max(1,round(height*factor)))
@@ -514,16 +592,26 @@ class PageSidebar(QDockWidget):
                         from rendering.ne_mixed_layers import paint_content
                         paint_content(c,painter,page,QRectF(image.rect()))
                 finally:painter.end()
-                pixmap=QPixmap.fromImage(image);icon=QIcon(pixmap);icon.addPixmap(pixmap,QIcon.Mode.Selected)
-                item.setIcon(icon);self.rendered.add(page)
-                # Bound thumbnail storage too, independently of the canvas raster cache.
-                if len(self.rendered)>24:
-                    old=max(self.rendered,key=lambda p:abs(p-page));self.list.item(old).setIcon(QIcon());self.rendered.remove(old)
+                self.publish_thumbnail(page,image)
             except Exception as exc:
                 diagnostic_exception('page sidebar thumbnail ' + str(page+1), exc)
                 item.setToolTip('缩略图生成失败，请查看日志：' + str(exc))
                 self.rendered.add(page)
             self.timer.start(0);break
+
+    def visible_pages(self):
+        """Use Qt's laid-out row lookup; never scan a thousand offscreen rows."""
+        viewport=self.list.viewport().rect()
+        index=self.list.indexAt(QPoint(viewport.center().x(),0))
+        if not index.isValid():
+            index=self.list.indexAt(QPoint(viewport.center().x(),1))
+        if not index.isValid():return
+        page=index.row()
+        while page<self.list.count():
+            rect=self.list.visualItemRect(self.list.item(page))
+            if rect.top()>viewport.bottom():break
+            if rect.intersects(viewport):yield page
+            page+=1
     def resizeEvent(self,event):
         super().resizeEvent(event)
         if hasattr(self,'timer'):self.timer.start(30)

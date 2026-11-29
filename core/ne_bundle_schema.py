@@ -190,3 +190,13 @@ PAYLOADS[20]='CreateGroup'
 # bool, and textField is an optional inline 8-byte entity reference.
 SCHEMA['ClearStyle']=(('scalar',16),('scalar',16),('scalar',1),('scalar',8))
 PAYLOADS[14]='ClearStyle'
+
+# Official Desktop CreateConnector (event 32). Slots 1 and 3 point at inline
+# 2I2f entity refs; a free finish uses 3I2f (20 bytes). Slot 5 is a vector of
+# 8-byte (pin:int8, offset:float32) bends. Our connector writer builds exactly
+# this shape, so page compaction must be able to preserve it.
+PAYLOADS[32]='CreateConnector'
+SCHEMA['CreateConnector']=(('scalar',1),('struct',16),('scalar',1),
+                           ('struct','finish'),('scalar',1),('vector',8),
+                           ('scalar',1),('scalar',1),('scalar',1),('scalar',1),
+                           ('scalar',4),('scalar',4),('scalar',8),('scalar',1))

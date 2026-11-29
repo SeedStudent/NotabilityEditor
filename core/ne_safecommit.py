@@ -103,6 +103,10 @@ def replace_with_retry(staged, destination, *, attempts=6, delay=0.15):
     Changing just the READONLY DOS attribute is reversible on a failed write.
     """
     staged, destination = Path(staged), Path(destination)
+    from core.ne_durable import sync_file,sync_directory
+    # Failure here leaves the original untouched. A rename alone does not
+    # flush the successfully validated archive's data to the filesystem.
+    sync_file(staged)
     if attempts < 1:
         raise ValueError('attempts must be positive')
     windows = _on_windows()
@@ -123,6 +127,7 @@ def replace_with_retry(staged, destination, *, attempts=6, delay=0.15):
         for index in range(attempts):
             try:
                 os.replace(staged, destination)
+                sync_directory(destination.parent)
                 return
             except PermissionError as exc:
                 errors.append(_record_error('os.replace', exc))
@@ -139,6 +144,7 @@ def replace_with_retry(staged, destination, *, attempts=6, delay=0.15):
                         break
                     try:
                         action(staged, destination)
+                        sync_directory(destination.parent)
                         return
                     except OSError as native_exc:
                         errors.append(_record_error(label, native_exc))

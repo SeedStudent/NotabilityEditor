@@ -1,6 +1,8 @@
 """Warm nearby pages after the visible page paints; workers own immutable input."""
 from dataclasses import dataclass,replace
 from threading import Condition
+from time import monotonic
+from infrastructure.ne_diagnostic_thread import DiagnosticQThread
 from PyQt6.QtCore import QObject,QThread,QTimer,QRectF,QSize,pyqtSignal
 from PyQt6.QtGui import QImage,QPainter
 from lxml import etree
@@ -59,13 +61,22 @@ def render_pair(job):
             if tile:painter.translate(-tile[0],-tile[1])
             if before:context.paintInsertedImages(painter,page,target,front=False)
             paint_native_scene(context,painter,page,target,entries=entries,reveal_tape=context.tape_revealed,source_page=job['source'])
-            if not before:context.paintInsertedImages(painter,page,target,front=True)
+            if not before:
+                context.paintInsertedImages(painter,page,target,front=True)
+                if job.get('connectors'):
+                    from images import ne_connector_model as connectors
+                    painter.save()
+                    painter.translate(target.left(),target.top())
+                    painter.scale(target.width()/context.dimensions[0],
+                                  target.height()/context.dimensions[1])
+                    connectors.paint_snapshot(painter,job['connectors'])
+                    painter.restore()
         finally:painter.end()
         pair.append(image)
     return pair
 
 
-class PageWorker(QThread):
+class PageWorker(DiagnosticQThread):
     ready=pyqtSignal(object,object,object,str)
 
     def __init__(self,parent=None):
@@ -104,7 +115,7 @@ class PageWarmup(QObject):
     def __init__(self,canvas):
         super().__init__(canvas)
         self.canvas=canvas;self.closed=False;self.view=None;self.signature=None
-        self.errors=set();self.completed=[]
+        self.errors=set();self.completed=[];self.quiet_until=0.
         self.timer=QTimer(self);self.timer.setSingleShot(True);self.timer.timeout.connect(self.schedule)
         self.worker=PageWorker(self);self.worker.ready.connect(self.received)
 
@@ -113,6 +124,12 @@ class PageWarmup(QObject):
         c=self.canvas;core=c.edits.core if hasattr(c.edits,'core') else c.edits
         signature=(first,last,dpr,c.zoom,core.token,core.cursor,c.content_cache.epoch,c.show_ink,c.ink_smoothing,c.tape_revealed)
         self.view=(first,last,dpr)
+        # Freezing dense neighbouring scenes belongs to an idle period. In a
+        # stream of short strokes the old zero-delay timer repeatedly copied
+        # thousands of strokes on the GUI thread between pointer events.
+        drawing=bool(core.pending or getattr(c,'_continuous_draw',None))
+        if drawing or (self.signature is not None and signature[4:6]!=self.signature[4:6]):
+            self.quiet_until=monotonic()+.25
         if signature!=self.signature:
             self.signature=signature;self.timer.start(0)
 
@@ -125,6 +142,9 @@ class PageWarmup(QObject):
 
     def _schedule(self):
         if self.closed or self.view is None:return
+        remaining=self.quiet_until-monotonic()
+        if remaining>0:
+            self.timer.start(max(1,round(remaining*1000)));return
         c=self.canvas
         tiles=getattr(c,'view_tiles',None)
         if c.edit_tool=='read' and tiles is not None and tiles.busy():
@@ -161,8 +181,8 @@ class PageWarmup(QObject):
                          for z,ident,kind,value in scene(c,page,include_ink=c.show_ink,static=True,defer_svg=True)]
             jobs.append(dict(key=key,source=source,raw=raw,offset=0 if c.local_ink else source,
                              context=context,entries=entries,dpr=dpr,
-                             layers={ident:int(item['raw'].get('data-z-index',0))
-                                     for ident,item in c.official_image_edits.layer_items.items()}))
+                             layers={ident:item['current']
+                                     for ident,item in c.official_image_edits.layer_changes.items()}))
         self.worker.replace_jobs(jobs)
         if jobs and not self.worker.isRunning():self.worker.start(QThread.Priority.LowPriority)
 

@@ -107,7 +107,8 @@ def migrate_user_data(*, base=None, settings_factory=None):
     settings win, with old values retained in an INI inside the new data folder.
     """
     from PyQt6.QtCore import QLockFile
-    parent = Path(base or os.environ.get('LOCALAPPDATA') or tempfile.gettempdir())
+    from platform_integration.ne_paths import data_parent
+    parent = Path(base) if base is not None else data_parent()
     source, destination = parent / 'NotabilityViewer', parent / 'NotabilityEditor'
     _plain_path(source)
     _plain_path(destination)

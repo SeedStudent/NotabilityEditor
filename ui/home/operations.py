@@ -1,4 +1,5 @@
 """File operations for the desktop library, with reversible index updates."""
+from infrastructure.ne_diagnostics import operation as diagnostic_operation
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
@@ -100,6 +101,9 @@ class NotebookOperations:
             return str(source)
         destination.mkdir(parents=True, exist_ok=True)
         target = available_note_path(destination, source.name)
+        from .journal import FileJournal
+        journal=FileJournal(self.library.store)
+        intent=journal.begin('move',source,target,entry)
         rename_file(source, target)
         try:
             self._update_path(path, str(target), category, movement={
@@ -108,7 +112,9 @@ class NotebookOperations:
                 'reason': reason}, commit=commit)
         except Exception:
             rename_file(target, source)
+            journal.finish(intent)
             raise
+        if commit:journal.finish(intent)
         if cleanup:
             self.cleanup_empty_folders(source)
         return str(target)
@@ -242,21 +248,32 @@ class NotebookOperations:
             return str(target)
         if target.exists():
             raise ValueError('已有同名文件，请使用其他名称。')
+        from .journal import FileJournal
+        journal=FileJournal(self.library.store)
+        intent=journal.begin('move',source,target,self.entry(path))
         rename_file(source, target)
         try:
             self._update_path(path, str(target), category)
         except Exception:
             rename_file(target, source)
+            journal.finish(intent)
             raise
+        journal.finish(intent)
         return str(target)
 
     @library_transaction
+    @diagnostic_operation('remove_library_note')
     def remove(self, path, *, delete_file=False):
+        from .journal import FileJournal
+        journal=FileJournal(self.library.store)
+        intent=journal.begin('trash',path,None,self.entry(path)) if delete_file else None
         snapshot = self._update_path(path)
         if delete_file:
             try:
                 trash_file(path)
             except Exception:
                 self.restore(snapshot)
+                journal.finish(intent)
                 raise
+            journal.finish(intent)
             self.cleanup_empty_folders(Path(path))

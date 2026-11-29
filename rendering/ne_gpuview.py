@@ -59,7 +59,9 @@ class GpuViewport(QObject):
             self.canvas.removeEventFilter(self);self.canvas._gpu_view=None;self.canvas.update()
         self.canvas=None
         surface=self.surface;self.surface=None
-        if surface is not None and not sip.isdeleted(surface):surface.hide();surface.deleteLater()
+        if surface is not None and not sip.isdeleted(surface):
+            surface.disconnect_context()
+            surface.hide();surface.deleteLater()
         self.description='软件绘制'
 
     def setEnabled(self,enabled):
@@ -80,6 +82,19 @@ class GpuViewport(QObject):
             from PyQt6.QtOpenGLWidgets import QOpenGLWidget
             owner=self;generation=self._generation
             class Surface(QOpenGLWidget):
+                def disconnect_context(self):
+                    context=getattr(self,'_context',None)
+                    if context is not None and not sip.isdeleted(context):
+                        try:context.aboutToBeDestroyed.disconnect(self.context_lost)
+                        except (TypeError,RuntimeError):pass
+                    self._context=None
+
+                def context_lost(self):
+                    owner._context_lost(self,generation)
+
+                def presented(self):
+                    owner._presented(self,generation)
+
                 def initializeGL(self):
                     if not owner._current(self,generation):return
                     try:
@@ -94,8 +109,12 @@ class GpuViewport(QObject):
                         if isinstance(renderer,bytes):renderer=renderer.decode('utf-8','replace')
                         renderer=str(renderer or '')
                         if not hardware_renderer(renderer):raise RuntimeError('当前驱动仅提供软件 OpenGL')
+                        self.disconnect_context()
                         self._context=context
-                        context.aboutToBeDestroyed.connect(lambda:owner._context_lost(self,generation))
+                        # Bound QObject slots disconnect on destruction. A
+                        # lambda capturing this widget creates a cycle that
+                        # may be collected while native context teardown emits.
+                        context.aboutToBeDestroyed.connect(self.context_lost)
                         owner._frame_key=None;owner._dirty=None
                         owner.active=True;owner.description=renderer
                         diagnostic_stage('GPU viewport: '+renderer)
@@ -140,8 +159,10 @@ class GpuViewport(QObject):
             surface.setUpdateBehavior(QOpenGLWidget.UpdateBehavior.PartialUpdate)
             surface.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents,True)
             surface.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            surface.frameSwapped.connect(lambda:self._presented(surface,generation))
+            surface.frameSwapped.connect(surface.presented)
             self.surface=surface;surface.setGeometry(self.scroll.viewport().rect());surface.show();surface.raise_()
+            editor=getattr(self.canvas,'_sticky_inline',None)
+            if editor is not None:editor.raise_()
             QTimer.singleShot(350,lambda:self._verify(surface,generation))
         except Exception as exc:self._fail(str(exc))
 
@@ -196,7 +217,9 @@ class GpuViewport(QObject):
     def _fallback(self,generation):
         if generation!=self._generation:return
         surface=self.surface;self.surface=None
-        if surface is not None and not sip.isdeleted(surface):surface.hide();surface.deleteLater()
+        if surface is not None and not sip.isdeleted(surface):
+            surface.disconnect_context()
+            surface.hide();surface.deleteLater()
         if self.canvas is not None and not sip.isdeleted(self.canvas):self.canvas.update()
         self.changed.emit(False,self.description)
 

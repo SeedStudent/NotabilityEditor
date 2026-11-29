@@ -1,5 +1,6 @@
 """Categorized menus sharing the toolbar actions and document state."""
 from pathlib import Path
+import sys
 from PyQt6.QtCore import Qt,QUrl
 from PyQt6.QtGui import QDesktopServices,QActionGroup
 from PyQt6.QtWidgets import (QDialog,QVBoxLayout,QHBoxLayout,QLabel,QCheckBox,
@@ -9,6 +10,47 @@ from ui.ne_ui import add_dialog_header,add_dialog_hint,add_dialog_divider
 from ui.ne_shortcuts import show_shortcuts
 from ui.ne_toolbar import tool_icon
 from images.ne_image_toolbar_state import action_states
+from core.ne_updates import ISSUES_URL,GITEE_ISSUES_URL
+
+
+FEEDBACK_LINKS=(
+    ('GitHub 问题反馈',ISSUES_URL),
+    ('Gitee 问题反馈',GITEE_ISSUES_URL),
+)
+
+
+def _feedback_open_failed(owner,url):
+    QMessageBox.information(owner,'问题反馈',f'无法打开浏览器，请手动访问：\n{url}')
+
+
+def open_feedback_url(owner,url):
+    if QDesktopServices.openUrl(QUrl(url)):
+        return True
+    _feedback_open_failed(owner,url)
+    return False
+
+
+def add_feedback_actions(owner,menu):
+    feedback=menu.addMenu('问题反馈')
+    feedback.setObjectName('helpFeedbackMenu')
+    feedback.setToolTipsVisible(True)
+    owner.feedback_menu=feedback
+    owner.feedback_actions={}
+    for label,url in FEEDBACK_LINKS:
+        action=owner.action(feedback,label,lambda checked=False,u=url:open_feedback_url(owner,u))
+        action.setToolTip(url)
+        action.setStatusTip(url)
+        owner.feedback_actions[label]=action
+    return feedback
+
+
+def add_help_actions(owner,help):
+    from settings.ne_updates import show_update_check
+    owner.check_updates_action=owner.action(help,'检查更新…',lambda:show_update_check(owner))
+    add_feedback_actions(owner,help)
+    owner.help_action=owner.action(help,'操作与快捷键',lambda:show_help(owner),'F1')
+    owner.action(help,'自定义快捷键…',lambda:show_shortcuts(owner))
+    owner.action(help,'关于 NotabilityEditor',lambda:show_about(owner))
 
 
 def apply_selection_preferences(owner,*,activate=False):
@@ -41,14 +83,14 @@ def build_menus(owner):
     import_menu=owner.import_menu=file.addMenu('导入')
     owner.pdf_note_action=owner.action(import_menu,'从 PDF 导入…',owner.import_pdf_as_ntb,'Ctrl+Shift+N')
     owner.pdf_note_action.setToolTip('仅支持 PDF：保留每页原始底图并创建可编辑的 NTB 笔记')
-    file.addSeparator()
-    file.addActions([owner.save_action,owner.save_as_action]);file.addSeparator()
     export=file.addMenu('导出')
     owner.export_pdf_action=owner.action(export,'导出为 PDF…',owner.export_to_pdf,'Ctrl+Shift+E')
     owner.export_note_action=owner.action(export,'导出为 NOTE…',owner.export_to_note)
     owner.export_note_action.setToolTip('NTB 转 NOTE 为实验性转换：背景及图片合成为 PDF，官方兼容性仍待验证')
     file.addSeparator()
-    owner.exit_action=owner.action(file,'退出',owner.close,'Alt+F4')
+    file.addActions([owner.save_action,owner.save_as_action])
+    file.addSeparator()
+    owner.exit_action=owner.action(file,'退出',owner.close,'Ctrl+Q' if sys.platform == 'darwin' else 'Alt+F4')
 
     edit=owner.menus['编辑'];edit.addActions([owner.undo_action,owner.redo_action]);edit.addSeparator()
     def select_all():
@@ -129,25 +171,15 @@ def build_menus(owner):
     owner.gpu_action.setToolTip('可用时使用显卡绘制笔记；不兼容时自动使用软件绘制')
     from settings.ne_appsettings import show_application_info,show_registration
     settings=owner.menus['设置']
-    from infrastructure.ne_diagnostics import current_level,set_level,log_directory
-    logging=settings.addMenu('日志级别')
-    owner.log_level_group=QActionGroup(owner)
-    owner.log_level_group.setExclusive(True)
-    owner.log_level_actions={}
-    for level,label in (('ERROR','错误'),('WARNING','警告'),('INFO','信息（默认）'),('DEBUG','Debug（调试）')):
-        action=logging.addAction(label)
-        action.setCheckable(True);action.setChecked(current_level()==level)
-        action.setToolTip('记录本级别及更严重的日志；切换后立即生效并保存')
-        owner.log_level_group.addAction(action);owner.log_level_actions[level]=action
-        def change_level(checked=False,value=level):
-            if checked:
-                set_level(value)
-                owner.statusBar().showMessage('日志级别已设为 '+value,4000)
-        action.triggered.connect(change_level)
-    owner.action(logging,'打开日志目录',lambda:QDesktopServices.openUrl(QUrl.fromLocalFile(str(log_directory()))))
+    owner.recovery_action=owner.action(settings,'恢复未保存的笔记…',owner.recover_unsaved_note)
+    owner.recovery_action.setToolTip('手动恢复本地快照，包括启动时选择不再提醒的快照')
+    from ui.ne_diagnostic_settings import install_settings
+    install_settings(owner, settings)
     settings.addSeparator()
     owner.restart_action=owner.action(settings,'重启应用',owner.restart_application)
-    owner.register_action=owner.action(settings,'注册应用到 Windows…',lambda:show_registration(owner))
+    owner.register_action=None
+    if sys.platform == 'win32':
+        owner.register_action=owner.action(settings,'注册应用到 Windows…',lambda:show_registration(owner))
     owner.app_info_action=owner.action(settings,'应用信息与数据位置…',lambda:show_application_info(owner))
     view.addSeparator();panels=view.addMenu('工具栏')
     panels.addActions([owner.read_toolbar.toggleViewAction(),owner.edit_toolbar.toggleViewAction()])
@@ -182,15 +214,7 @@ def build_menus(owner):
     owner.defaults_action=owner.action(tools,'默认打开程序…',owner.show_default_settings)
     settings.addAction(owner.defaults_action)
 
-    from settings.ne_updates import show_update_check
-    settings.addSeparator()
-    owner.check_updates_action=owner.action(settings,'检查更新…',lambda:show_update_check(owner))
-
-    help=owner.menus['帮助']
-    owner.help_action=owner.action(help,'操作与快捷键',lambda:show_help(owner),'F1')
-    owner.action(help,'自定义快捷键…',lambda:show_shortcuts(owner))
-    help.addAction(owner.check_updates_action)
-    owner.action(help,'关于 NotabilityEditor',lambda:show_about(owner))
+    add_help_actions(owner,owner.menus['帮助'])
     # Menus use text and checks; toolbar icons retain their button colors.
     for action in [*owner.tools.values(),owner.undo_action,owner.redo_action,owner.save_action,owner.save_as_action,owner.export_pdf_action,owner.export_note_action,
                    owner.editor_panel.delete_action,owner.editor_panel.clear_action]:
@@ -298,6 +322,7 @@ def refresh_menu_state(owner):
     busy=bool(owner.worker or owner.saver or getattr(owner,'pdf_importer',None)
               or getattr(getattr(owner,'workspace',None),'importer',None) or batch)
     if hasattr(owner,'restart_action'):owner.restart_action.setEnabled(not busy)
+    if hasattr(owner,'recovery_action'):owner.recovery_action.setEnabled(not busy)
     editing_busy=bool(owner.worker or getattr(owner,'pdf_importer',None)
                       or getattr(getattr(owner,'workspace',None),'importer',None) or batch)
     ready=bool(owner.prepared and not editing_busy)
@@ -356,7 +381,8 @@ def refresh_menu_state(owner):
     owner.save_action.setEnabled(editable)
     owner.save_as_action.setEnabled(editable and not busy)
     owner.select_all_action.setEnabled(editable)
-    for name,action in owner.tools.items():action.setEnabled(paged if name=='read' else image_ready if name=='image' else editable)
+    for name,action in owner.tools.items():action.setEnabled(paged if name=='read' else image_ready if name in ('image','sticky') else editable)
+    if hasattr(owner.editor_panel,'sticky_controls'):owner.editor_panel.sticky_controls.sync()
     for action in owner.shape_actions.values():action.setEnabled(editable)
     for action in (owner.zoom_in_action,owner.zoom_out_action,owner.fit_action):action.setEnabled(ready)
     for action in (owner.previous_action,owner.next_action,owner.first_action,owner.last_action,owner.goto_action):action.setEnabled(paged)
@@ -394,7 +420,8 @@ def show_about(owner):
     layout=QVBoxLayout(dialog)
     layout.setContentsMargins(26,24,26,22)
     layout.setSpacing(16)
-    add_dialog_header(layout,'NotabilityEditor','版本 0.7.10-Beta · Windows 本地笔记查看与编辑')
+    platform_name = 'macOS' if sys.platform == 'darwin' else ('Windows' if sys.platform == 'win32' else '桌面')
+    add_dialog_header(layout,'NotabilityEditor',f'版本 0.8.0-Beta · {platform_name} 本地笔记查看与编辑')
     add_dialog_divider(layout)
     info=QLabel('打开文件支持 NTB、NOTE；导入功能目前只支持 PDF，并创建可编辑的 NTB。\nNTB 支持画笔、荧光笔、页面管理及批量删除。\n'
                 '可导出带底图和笔迹的 PDF，也可导出 NOTE。')
@@ -466,6 +493,8 @@ def show_help(owner):
         pane_layout.setContentsMargins(16,20,16,12)
         pane_layout.setSpacing(13)
         for heading,description in entries:
+            if sys.platform == 'darwin':
+                description = description.replace('Ctrl+', '⌘').replace('Alt+', '⌥').replace('Shift+', '⇧')
             header=QLabel(heading)
             header.setStyleSheet('font-weight:600;color:#0f172a;font-size:13px;')
             pane_layout.addWidget(header)

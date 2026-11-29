@@ -6,6 +6,7 @@ page. This narrow adapter normalizes that family to the existing per-page writer
 """
 import struct
 import formats.ne_ntb as n
+from core.ne_save_work import checked_once
 
 
 def range_page_info(data, *, structure=None):
@@ -57,9 +58,11 @@ def range_page_info(data, *, structure=None):
             'tail':b.u32(last.field(0)+4),'width':w,'height':h}
 
 
+@checked_once
 def expand_range_pages(data):
     """Preserve ink vectors/settings while giving every sheet its own page ID."""
-    info=range_page_info(data)
+    from formats.ne_native import read_structure
+    info=range_page_info(data,structure=read_structure(data))
     if info is None:return data
     from formats.ne_native import Builder, read_structure, NativeWriteError
     b,root,events=read_structure(data)

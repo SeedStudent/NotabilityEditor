@@ -5,7 +5,9 @@ from threading import Condition
 import copy
 import math
 from lxml import etree
-from PyQt6.QtCore import QObject,QThread,QTimer,QRectF,pyqtSignal
+from infrastructure.ne_diagnostic_thread import DiagnosticQThread
+from PyQt6.QtCore import QObject,QThread,QTimer,QRectF,QSize,QByteArray,QBuffer,QIODevice,pyqtSignal
+from PyQt6.QtGui import QPainter
 from rendering.ne_page_warmup import FrozenPage,render_pair
 from rendering.ne_mixed_layers import scene
 from editing.ne_inksmooth import smooth_svg_path
@@ -18,6 +20,7 @@ class TileScene:
     entries: tuple
     bounds: dict
     layers: dict
+    connectors: tuple = ()
     prepared: object = None
 
     def select(self,source,rect):
@@ -57,7 +60,55 @@ def render_tile(job):
     return render_pair(dict(job,context=snapshot.context,entries=entries))
 
 
-class TileWorker(QThread):
+def freeze_save_thumbnail(canvas):
+    """GUI-thread capture; worker owns the detached raster and scene values."""
+    c=canvas;page=0;w,h=c.sizes[page];size=QSize(600,max(1,round(600*h/w)))
+    background=c._render_page(page,size,background_only=True).copy()
+    source=c.edits.page_key(page) if hasattr(c.edits,'page_key') else page
+    overlays=tuple(tuple(copy.deepcopy(item) for item in c._image_records(page,front)) for front in (False,True))
+    assets={item['asset']:c.image_layers.assets[item['asset']] for records in overlays for item in records}
+    context=FrozenPage(c.editPageSize(page),c.archive_path,c.note_height,c.local_ink,
+                       c.ink_smoothing,c.tape_revealed,overlays,assets)
+    entries=tuple((z,ident,kind,copy.deepcopy(value) if isinstance(value,dict) else
+                   replace(value) if kind=='stroke' else value)
+                  for z,ident,kind,value in scene(c,page,static=True,defer_svg=True))
+    layers={ident:item['current'] for ident,item in c.official_image_edits.layer_changes.items()}
+    from images import ne_connector_model as connectors
+    try:links=connectors.snapshot(c,page)
+    except Exception as exc:
+        diagnostic_exception('freeze save connectors',exc);links=()
+    snapshot=TileScene(context,entries,{},layers,links)
+    key=(page,size.width(),size.height(),None,source,None,None,(2**65,2**65))
+    return dict(key=(0,key),snapshot=snapshot,source=source,background=background,
+                connectors=links)
+
+
+def render_save_thumbnail(job):
+    from rendering.ne_mixed_layers import paint_native_scene
+    image=job['background'];painter=QPainter(image);snapshot=job['snapshot']
+    target=QRectF(image.rect());nw,nh=snapshot.context.dimensions
+    try:
+        entries=snapshot.select(job['source'],QRectF(0,0,nw,nh))
+        snapshot.context.paintInsertedImages(painter,0,target,front=False)
+        paint_native_scene(snapshot.context,painter,0,target,entries=entries,
+                           source_page=job['source'],reveal_tape=False)
+        snapshot.context.paintInsertedImages(painter,0,target,front=True)
+        if job.get('connectors'):
+            from images import ne_connector_model as connectors
+            painter.save()
+            painter.translate(target.left(),target.top())
+            painter.scale(target.width()/nw,target.height()/nh)
+            connectors.paint_snapshot(painter,job['connectors'])
+            painter.restore()
+    finally:painter.end()
+    data=QByteArray();buffer=QBuffer(data);buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+    try:
+        if not image.save(buffer,'PNG'):raise OSError('无法生成笔记封面')
+    finally:buffer.close()
+    return bytes(data)
+
+
+class TileWorker(DiagnosticQThread):
     ready=pyqtSignal(object,object,str)
 
     def __init__(self,parent):
@@ -184,8 +235,12 @@ class ViewTiles(QObject):
                        replace(value) if kind=='stroke' else value)
                       for z,ident,kind,value in scene(c,page,include_ink=c.show_ink,static=True,defer_svg=True))
         bounds={value:c._ink_render_bounds.get(value) for _,_,kind,value in entries if kind=='svg-bytes'}
-        layers={ident:int(item['raw'].get('data-z-index',0)) for ident,item in c.official_image_edits.layer_items.items()}
-        snapshot=TileScene(context,entries,bounds,layers)
+        layers={ident:item['current'] for ident,item in c.official_image_edits.layer_changes.items()}
+        from images import ne_connector_model as connectors
+        try:links=connectors.snapshot(c,page)
+        except Exception as exc:
+            diagnostic_exception('freeze page connectors',exc);links=()
+        snapshot=TileScene(context,entries,bounds,layers,links)
         self.snapshots[snapshot_key]=snapshot
         while len(self.snapshots)>2:self.snapshots.popitem(last=False)
         return snapshot
@@ -198,6 +253,10 @@ class ViewTiles(QObject):
         if request in self.cache:
             self.cache.move_to_end(request);return self.cache[request]
         if request not in self.errors:
+            # Keep only the newest size/revision for a given page. Finished
+            # old jobs already fail the page identity + revision check.
+            for old,value in list(self.thumbnail_requests.items()):
+                if value[1]==page and old!=request:self.thumbnail_requests.pop(old,None)
             self.thumbnail_requests[request]=(request,page,key,None)
             while len(self.thumbnail_requests)>4:self.thumbnail_requests.popitem(last=False)
             self.timer.start(0)
@@ -225,7 +284,8 @@ class ViewTiles(QObject):
                     raster_key=(page,max(1,round(key[1]*factor)),max(1,round(key[2]*factor)))+key[3:]
                 elif tile is not None:tile=(tile[0]-1,tile[1]-1,tile[2]+2,tile[3]+2)
                 jobs.append(dict(request=request,key=(c.content_cache.epoch,raster_key),source=key[4],
-                                 snapshot=snapshot,tile=tile,dpr=self.dpr,view_key=key))
+                                 snapshot=snapshot,tile=tile,dpr=self.dpr,view_key=key,
+                                 connectors=snapshot.connectors if request[0]=='thumbnail' else ()))
                 if request[0]=='preview':jobs[-1]['clip_native']=self.preview_clips[request]
         except Exception as exc:
             diagnostic_exception('prepare visible tiles',exc)

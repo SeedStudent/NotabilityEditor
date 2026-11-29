@@ -2,7 +2,7 @@
 from pathlib import Path
 import math
 from PyQt6.QtCore import Qt,QSize,QByteArray,QPointF
-from PyQt6.QtGui import QActionGroup,QColor,QIcon,QPainter,QPen,QPixmap
+from PyQt6.QtGui import QActionGroup,QColor,QIcon,QPainter,QPen,QPixmap,QKeySequence
 from PyQt6.QtSvg import QSvgRenderer
 from PyQt6.QtWidgets import (QFrame,QWidget,QHBoxLayout,QVBoxLayout,QToolButton,QMenu,
                              QLabel,QDoubleSpinBox,QSpinBox,QComboBox,QStackedWidget,QSizePolicy,QAbstractSpinBox,QLayout)
@@ -12,6 +12,11 @@ from ui.ne_colors import ColorPalette
 from ui.ne_tool_buttons import ToolbarButton,EditorToolRow
 
 ICONS={
+ 'arrow_up':'<path d="M12 21V3m-6 6 6-6 6 6"/>',
+ 'arrow_down':'<path d="M12 3v18m-6-6 6 6 6-6"/>',
+ 'arrow_left':'<path d="M21 12H3m6-6-6 6 6 6"/>',
+ 'arrow_right':'<path d="M3 12h18m-6-6 6 6-6 6"/>',
+ 'sticky':'<path d="M4 3h16v12l-6 6H4V3Zm10 18v-6h6M8 8h8M8 12h5"/>',
  'shape':'<rect x="3" y="3" width="10" height="10" rx="1"/><circle cx="16" cy="16" r="6"/>',
  'shape_line':'<path d="M4 20 20 4"/>',
  'shape_arrow':'<path d="M4 20 20 4M10 4h10v10"/>',
@@ -29,6 +34,7 @@ ICONS={
  'layer_down':'<path d="M5 4h14M5 8h14M12 12v9m-4-4 4 4 4-4"/>',
  'layer_front':'<path d="M3 4h18M12 19V8m-5 5 5-5 5 5M5 22h14"/>',
  'layer_back':'<path d="M3 20h18M12 5v11m-5-5 5 5 5-5M5 2h14"/>',
+ 'layers':'<path d="m12 3 9 5-9 5-9-5 9-5Z"/><path d="m3 12 9 5 9-5"/><path d="m3 16 9 5 9-5"/>',
  'erase':'<path d="m3 14 10-11a2 2 0 0 1 3 0l5 5a2 2 0 0 1 0 3L11 21H8l-5-4a2 2 0 0 1 0-3ZM8 9l9 8M11 21h10"/>',
  'select':'<rect x="4" y="4" width="16" height="16" rx="1" stroke-dasharray="3 3"/><path d="M2 6V2h4M18 2h4v4M22 18v4h-4M6 22H2v-4"/>',
  'read':'<path d="M8 12V5a2 2 0 0 1 4 0v7-8a2 2 0 0 1 4 0v8-6a2 2 0 0 1 4 0v9c0 5-3 7-7 7-3 0-5-2-7-5l-3-4a2 2 0 0 1 3-3l2 2Z"/>',
@@ -57,12 +63,42 @@ ICONS={
  'collapse':'<path d="M3 9h6V3M21 9h-6V3M3 15h6v6M21 15h-6v6"/>',
  'close':'<path d="m6 6 12 12M18 6 6 18"/>',
  'search':'<circle cx="10" cy="10" r="6"/><path d="m15 15 6 6"/>',
+ 'palette':'<path d="M12 3a9 9 0 0 0 0 18h1.6a2 2 0 0 0 0-4h-.9a1.6 1.6 0 0 1 0-3.2H16a5 5 0 0 0 5-5c0-3.4-4-5.8-9-5.8Z"/><circle cx="7.5" cy="10" r="1.1"/><circle cx="11" cy="7" r="1.1"/><circle cx="15.5" cy="8.4" r="1.1"/>',
+ 'width':'<path d="M3 12h18M6.5 8.5 3 12l3.5 3.5M17.5 8.5 21 12l-3.5 3.5"/>',
+ 'opacity':'<circle cx="12" cy="12" r="8.2"/><path d="M6.4 17.6 17.6 6.4M4.9 14.9 14.9 4.9M9.1 19.1 19.1 9.1"/>',
+ 'size':'<circle cx="12" cy="12" r="7.5" stroke-dasharray="3 2.4"/><circle cx="12" cy="12" r="2.2"/>',
+ 'erase_mode':'<path d="m4.4 15.4 7.2-8.2a2 2 0 0 1 3-.1l2.6 2.4a2 2 0 0 1 .1 2.9l-5.2 5.9H7.2Z"/><path d="M14.2 21h6.4" stroke-dasharray="2 2.2"/>',
+ 'pattern':'<rect x="3.5" y="5.5" width="17" height="13" rx="2"/><path d="M8.8 5.5v13M12 5.5v13M15.2 5.5v13"/>',
+ 'study':'<path d="M3 3l18 18"/><path d="M10.6 6.3A9.6 9.6 0 0 1 12 6.2c5 0 9 5.8 9 5.8a17 17 0 0 1-3.2 3.4M6.4 7.9A17.6 17.6 0 0 0 3 12s4 5.8 9 5.8c1.2 0 2.3-.3 3.3-.8"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/>',
+ 'scale':'<rect x="7.5" y="7.5" width="9" height="9" rx="1"/><path d="M3 8V3h5M21 8V3h-5M3 16v5h5M21 16v5h-5"/>',
+ 'deselect':'<rect x="4" y="4" width="16" height="16" rx="1" stroke-dasharray="3 2.6"/><path d="m9.4 9.4 5.2 5.2M14.6 9.4l-5.2 5.2"/>',
+ 'image_manage':'<rect x="7" y="3" width="14" height="12" rx="2"/><rect x="3" y="8" width="14" height="13" rx="2"/><circle cx="7" cy="12" r="1.4"/><path d="m3.6 18.4 3.8-3.6 2.4 2.3"/>',
+ 'read_mode':'<path d="M12 6.4C10.2 4.7 7.4 3.8 4 3.8v13.6c3.4 0 6.2.9 8 2.6 1.8-1.7 4.6-2.6 8-2.6V3.8c-3.4 0-6.2.9-8 2.6ZM12 6.4v13.6"/>',
+ 'text':'<path d="M5 5.5h14M12 5.5v13M8.6 18.5h6.8"/>',
+ 'connector':'<path d="M5.6 16.8c5.4 0 5.4-9.6 12.8-9.6"/><circle cx="4.6" cy="16.8" r="1.9"/><circle cx="19.4" cy="7.2" r="1.9"/>',
+ 'more':'<circle cx="6" cy="12" r="1.3"/><circle cx="12" cy="12" r="1.3"/><circle cx="18" cy="12" r="1.3"/>',
+ 'drag':'<path d="M7 6h3M14 6h3M7 12h3M14 12h3M7 18h3M14 18h3"/>',
+ 'align_left':'<path d="M3.5 4v16M7 7h13M7 12h8M7 17h11"/>',
+ 'align_center':'<path d="M12 3v18M5.5 7h13M8 12h8M6.5 17h11"/>',
+ 'align_right':'<path d="M20.5 4v16M4 7h13M9 12h8M6 17h11"/>',
+ 'info':'<circle cx="12" cy="12" r="8.4"/><path d="M12 11v5.4M12 7.8v.2"/>',
 }
 
 def tool_icon(name,color='#475569'):
     pixmap=QPixmap(64,64);pixmap.fill(Qt.GlobalColor.transparent)
     svg=QSvgRenderer(QByteArray(('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g fill="none" stroke="'+color+'" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">'+ICONS[name]+'</g></svg>').encode()))
     painter=QPainter(pixmap);svg.render(painter);painter.end();return QIcon(pixmap)
+
+def icon_label(name,text):
+    """Compact row caption: outlined icon first, then the option name."""
+    holder=QWidget();layout=QHBoxLayout(holder)
+    layout.setContentsMargins(0,0,0,0);layout.setSpacing(5)
+    icon=QLabel();icon.setPixmap(tool_icon(name).pixmap(16,16));icon.setFixedSize(16,16)
+    icon.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+    caption=QLabel(text);caption.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+    layout.addWidget(icon);layout.addWidget(caption)
+    holder.setAccessibleName(text)
+    return holder
 
 def restore_color(value,default):
     """Read a QColor-compatible saved RGB value; never trust corrupt settings."""
@@ -335,7 +371,7 @@ class EditorPanel(QFrame):
         top=self.tool_row.tools_layout
         self.tool_buttons={}
         group=QActionGroup(self);group.setExclusive(True);owner.tools={}
-        for tool,label,key in [('draw','画笔','B'),('highlight','荧光笔','H'),('tape','遮字胶带','T'),('shape','图形','G'),('erase','橡皮擦','E'),('select','选择','S'),('image','图片','I'),('read','阅读','V')]:
+        for tool,label,key in [('draw','画笔','B'),('highlight','荧光笔','H'),('tape','遮字胶带','T'),('shape','图形','G'),('erase','橡皮擦','E'),('select','选择','S'),('image','图片','I'),('sticky','便签',''),('read','阅读','V')]:
             action=owner.action(self,label,lambda checked=False,t=tool:owner.select_tool(t),key)
             action.setCheckable(True);action.setToolTip(f'{label}（{key}）');action.setIcon(tool_icon(tool));group.addAction(action);owner.tools[tool]=action
             self.tool_buttons[tool]=self.tool_button(top,action)
@@ -363,7 +399,7 @@ class EditorPanel(QFrame):
         owner.undo_action.setEnabled(False);owner.redo_action.setEnabled(False)
         self.settings=QStackedWidget();self.settings.setFixedHeight(46);layout.addWidget(self.settings)
         self.pages={}
-        for tool in ('draw','highlight','tape','shape','erase','select','image','read'):
+        for tool in ('draw','highlight','tape','shape','erase','select','image','sticky','read'):
             page=QWidget();page.setObjectName('toolSettings');row=QHBoxLayout(page);row.setContentsMargins(12,5,12,5);row.setSpacing(8)
             self.pages[tool]=(page,row);self.settings.addWidget(page)
         row=self.pages['draw'][1];colors=QActionGroup(self);colors.setExclusive(True)
@@ -372,7 +408,7 @@ class EditorPanel(QFrame):
         pen_preset=restore_preset(owner.color_settings.value('draw/preset_color',COLORS['红']),COLORS)
         owner.pen_color_is_custom=owner.color_settings.value('draw/use_custom',False,type=bool)
         owner.current_color=owner.custom_pen_color if owner.pen_color_is_custom else pen_preset
-        row.addWidget(QLabel('颜色'))
+        row.addWidget(icon_label('palette','颜色'))
         for name,color in COLORS.items():
             action=owner.action(self,name,lambda checked=False,c=color:owner.select_color(c))
             action.setCheckable(True);action.setChecked(not owner.pen_color_is_custom and pen_preset==color)
@@ -388,7 +424,7 @@ class EditorPanel(QFrame):
         owner.custom_pen_action.setChecked(owner.pen_color_is_custom)
         self.custom_pen_button=CustomColorButton(owner.custom_pen_color)
         self.custom_pen_button.setDefaultAction(owner.custom_pen_action);row.addWidget(self.custom_pen_button)
-        self.separator(row);row.addWidget(QLabel('笔宽'))
+        self.separator(row);row.addWidget(icon_label('width','笔宽'))
         self.width_buttons=[]
         for value in (1.,2.,4.):
             button=WidthButton(value);button.clicked.connect(lambda checked=False,v=value:owner.pen_size.setValue(v));self.width_buttons.append(button);row.addWidget(button)
@@ -402,7 +438,7 @@ class EditorPanel(QFrame):
         highlight_preset=restore_preset(owner.color_settings.value('highlight/preset_color',HIGHLIGHT_COLORS['黄']),HIGHLIGHT_COLORS)
         owner.highlight_color_is_custom=owner.color_settings.value('highlight/use_custom',False,type=bool)
         owner.current_highlight_color=owner.custom_highlight_color if owner.highlight_color_is_custom else highlight_preset
-        row.addWidget(QLabel('颜色'))
+        row.addWidget(icon_label('palette','颜色'))
         for name,color in HIGHLIGHT_COLORS.items():
             action=owner.action(self,name,lambda checked=False,c=color:owner.select_highlight_color(c))
             action.setCheckable(True);action.setChecked(not owner.highlight_color_is_custom and highlight_preset==color)
@@ -418,12 +454,12 @@ class EditorPanel(QFrame):
         owner.custom_highlight_action.setChecked(owner.highlight_color_is_custom)
         self.custom_highlight_button=CustomColorButton(owner.custom_highlight_color)
         self.custom_highlight_button.setDefaultAction(owner.custom_highlight_action);row.addWidget(self.custom_highlight_button)
-        self.separator(row);row.addWidget(QLabel('笔宽'))
+        self.separator(row);row.addWidget(icon_label('width','笔宽'))
         owner.highlight_size=QDoubleSpinBox();owner.highlight_size.setDecimals(1)
         owner.highlight_size.setRange(.1,256);owner.highlight_size.setSingleStep(.1)
         owner.highlight_size.setValue(restore_number(owner.color_settings.value('highlight/width',16),16,.1,256));owner.highlight_size.setFixedWidth(70)
         owner.highlight_size.setAccessibleName('荧光笔宽度');owner.highlight_size.setToolTip('笔宽 0.1～256；页面内显示与缩放同步的半透明笔尖预览');row.addWidget(owner.highlight_size)
-        self.separator(row);row.addWidget(QLabel('透明度'))
+        self.separator(row);row.addWidget(icon_label('opacity','透明度'))
         owner.highlight_opacity=QSpinBox();owner.highlight_opacity.setRange(10,80)
         owner.highlight_opacity.setSingleStep(5);owner.highlight_opacity.setValue(int(restore_number(owner.color_settings.value('highlight/opacity',42),42,10,80)))
         owner.highlight_opacity.setSuffix('%');owner.highlight_opacity.setFixedWidth(74)
@@ -435,13 +471,13 @@ class EditorPanel(QFrame):
         build_controls(owner,self)
         from ui.ne_shape_controls import build_controls as build_shape_controls
         build_shape_controls(owner,self)
-        row=self.pages['erase'][1];row.addWidget(QLabel('擦除方式'))
+        row=self.pages['erase'][1];row.addWidget(icon_label('erase_mode','擦除方式'))
         owner.erase_mode=QComboBox();owner.erase_mode.addItems(['局部擦除','整笔擦除']);owner.erase_mode.setFixedWidth(120)
         owner.erase_mode.setCurrentIndex(1 if owner.color_settings.value('erase/mode','partial')=='stroke' else 0)
         owner.erase_mode.setToolTip('局部擦除：减去接触区域，剩余片段可独立操作\n整笔擦除：删除接触的完整笔画；混合接触时优先擦荧光笔')
-        row.addWidget(owner.erase_mode);self.separator(row);row.addWidget(QLabel('大小'))
+        row.addWidget(owner.erase_mode);self.separator(row);row.addWidget(icon_label('size','大小'))
         owner.erase_size=QSpinBox();owner.erase_size.setRange(1,200);owner.erase_size.setValue(int(restore_number(owner.color_settings.value('erase/width',18),18,1,200)));owner.erase_size.setFixedWidth(80);owner.erase_size.setAccessibleName('橡皮擦大小');owner.erase_size.setToolTip('擦除直径（页面单位）；圆圈随页面缩放');row.addWidget(owner.erase_size)
-        row.addStretch();row.addWidget(QLabel('仅擦除笔迹 · Ctrl+Z 撤销 · Esc 取消'))
+        row.addStretch();self.erase_shortcut_hint=QLabel();row.addWidget(self.erase_shortcut_hint)
         owner.erase_mode.currentIndexChanged.connect(owner.update_edit_settings);owner.erase_size.valueChanged.connect(owner.update_edit_settings)
         # Restore before connecting persistence, so construction cannot overwrite
         # another preference with a control's temporary default.
@@ -459,18 +495,44 @@ class EditorPanel(QFrame):
         row.addWidget(self.selection_scale)
         self.scale_action=owner.action(self,'缩放',lambda:self.apply_selection_scale(owner))
         self.scale_action.setToolTip('按输入百分比等比例缩放选中笔迹；100% 保持原大小')
-        button=QToolButton();button.setDefaultAction(self.scale_action);row.addWidget(button)
+        self.scale_action.setIcon(tool_icon('scale'))
+        button=QToolButton();button.setDefaultAction(self.scale_action);button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon);button.setIconSize(QSize(18,18));row.addWidget(button)
         self.delete_action=owner.action(self,'删除',lambda:owner.canvas.deleteSelection() if hasattr(owner.canvas,'deleteSelection') else None)
         self.delete_action.setIcon(tool_icon('delete'));self.delete_action.setToolTip('删除选中笔迹（Delete）')
-        button=QToolButton();button.setDefaultAction(self.delete_action);button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon);button.setIconSize(QSize(20,20));row.addWidget(button)
+        button=QToolButton();button.setDefaultAction(self.delete_action);button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon);button.setIconSize(QSize(20,20));button.setMinimumWidth(max(76,button.sizeHint().width()));row.addWidget(button)
         self.clear_action=owner.action(self,'取消选择',lambda:owner.canvas.clearSelection() if hasattr(owner.canvas,'clearSelection') else None)
-        button=QToolButton();button.setDefaultAction(self.clear_action);row.addWidget(button)
+        self.clear_action.setIcon(tool_icon('deselect'))
+        button=QToolButton();button.setDefaultAction(self.clear_action);button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon);button.setIconSize(QSize(18,18));row.addWidget(button)
         # This is the *same* secondary settings row used by the eraser, pen,
         # and highlighter: images are no longer a separate QMainWindow toolbar.
         self.image_settings_row=self.pages['image'][1]
-        self.image_settings_row.addWidget(QLabel('图片管理'))
-        row=self.pages['read'][1];row.addWidget(QLabel('阅读模式'));row.addStretch();row.addWidget(QLabel('B 画笔    H 荧光笔    T 胶带    G 图形    E 橡皮擦    S 选择    I 图片    Ctrl+Z 撤销'))
+        self.image_settings_row.addWidget(icon_label('image_manage','图片管理'))
+        from ui.ne_sticky_controls import StickyControls
+        self.sticky_controls=StickyControls(owner,self.pages['sticky'][1])
+        row=self.pages['read'][1];row.addWidget(icon_label('read_mode','阅读模式'));row.addStretch()
+        self.read_shortcut_hint=QLabel();row.addWidget(self.read_shortcut_hint)
+        self._shortcut_hint_signature=None
+        for action in (*owner.tools.values(),owner.undo_action):
+            action.changed.connect(self.refresh_shortcut_hints)
+        self.refresh_shortcut_hints()
         self.selection_changed(0);self.set_tool('read')
+
+    def refresh_shortcut_hints(self):
+        actions={**self.owner.tools,'undo':self.owner.undo_action}
+        bindings={key:' / '.join(sequence.toString(QKeySequence.SequenceFormat.NativeText)
+                    for sequence in action.shortcuts() if not sequence.isEmpty())
+                  for key,action in actions.items()}
+        signature=tuple(bindings.items())
+        if signature==self._shortcut_hint_signature:return
+        self._shortcut_hint_signature=signature
+        labels=(('draw','画笔'),('highlight','荧光笔'),('tape','胶带'),('shape','图形'),
+                ('erase','橡皮擦'),('select','选择'),('image','图片'),('undo','撤销'))
+        def hint(key,label):return f'{bindings[key]} {label}' if bindings[key] else f'{label}（未设置）'
+        text='    '.join(hint(key,label) for key,label in labels)
+        self.read_shortcut_hint.setText(text);self.read_shortcut_hint.setToolTip(text)
+        self.erase_shortcut_hint.setText('仅擦除笔迹 · '+hint('undo','撤销')+' · Esc 取消')
+        for key,action in self.owner.tools.items():
+            action.setToolTip(action.text()+'（'+(bindings[key] or '未设置')+'）')
 
     def tool_button(self,row,action,*,icon_only=False):
         button=ToolbarButton(icon_only=icon_only);button.setDefaultAction(action)
@@ -500,7 +562,7 @@ class EditorPanel(QFrame):
             button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
             button.setIconSize(QSize(17,17))
             button.setFixedHeight(34)
-            button.setMinimumWidth(width)
+            button.setMinimumWidth(max(width,button.sizeHint().width()))
             button.setToolTip(action.toolTip())
             row.addWidget(button)
             return button

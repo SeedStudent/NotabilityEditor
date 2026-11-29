@@ -11,20 +11,13 @@ from platform_integration.ne_windows import (APP_ID, APP_NAME, APPLICATION_NAME,
                         CAPABILITIES, _query_string, register_application)
 from core.ne_version import ensure_registration_allowed
 from core.ne_identity import LEGACY_DISPLAY_NAMES
+from platform_integration.ne_paths import data_directory, install_directory
 
-# Release channel: relese. A same-base relese outranks every internal vN.
-VERSION = '0.7.10-Beta'
+# Release channel: relese. This is the v19 definition release.
+VERSION = '0.8.0-Beta'
 COMPATIBILITY_REVISION = '2026-10-29'
 UNINSTALL_KEY = r'Software\Microsoft\Windows\CurrentVersion\Uninstall\NotabilityEditor'
 MARKER = 'installation.json'
-
-
-def install_directory():
-    return Path(os.environ['LOCALAPPDATA']) / 'Programs' / 'NotabilityEditor'
-
-
-def data_directory():
-    return Path(os.environ.get('LOCALAPPDATA', tempfile.gettempdir())) / 'NotabilityEditor'
 
 
 def installed_matches_current(executable=None, installed=None):

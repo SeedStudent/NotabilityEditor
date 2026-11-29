@@ -20,7 +20,7 @@ class DesktopWorkspace(QObject):
         self.editor = EditorPage(owner.takeCentralWidget())
         self.home = HomePage(self.library, new_note=owner.create_new_note,
             open_note=owner.choose_file, import_note=self.import_note,
-            import_pdf=owner.import_pdf_as_ntb, open_path=owner.open_recent_file, import_folder=self.import_folder)
+            import_pdf=owner.import_pdf_as_ntb, open_path=owner.open_recent_file)
         self.home.changed.connect(self.library_changed)
         self.stack = QStackedWidget()
         self.stack.addWidget(self.home)
@@ -32,10 +32,8 @@ class DesktopWorkspace(QObject):
         file_menu = owner.menus['文件']
         self.home_action = owner.action(owner, '返回主页', self.return_home, 'Alt+Home')
         file_menu.insertAction(file_menu.actions()[0], self.home_action)
-        self.import_action = owner.action(owner, '导入笔记到笔记库…', self.import_note)
+        self.import_action = owner.action(owner, '导入笔记…', self.import_note)
         owner.import_menu.insertAction(owner.pdf_note_action, self.import_action)
-        self.folder_import_action = owner.action(owner, '导入文件夹到笔记库…', self.import_folder)
-        owner.import_menu.insertAction(owner.pdf_note_action, self.folder_import_action)
         self.show_home()
 
     def busy(self):
@@ -49,7 +47,6 @@ class DesktopWorkspace(QObject):
         self.home.set_busy(busy)
         self.home_action.setEnabled(not busy and not at_home)
         self.import_action.setEnabled(not busy)
-        self.folder_import_action.setEnabled(not busy and at_home)
         self.owner.page_toggle_action.setEnabled(not at_home and not busy)
         for name in ('编辑', '工具', '页面'):
             self.owner.menus[name].setEnabled(not at_home)
@@ -90,11 +87,11 @@ class DesktopWorkspace(QObject):
         self.refresh_state()
         owner.statusBar().showMessage('主页 · 拖入 NTB 或文件夹导入笔记库，文件夹名称作为分类名')
 
-    def return_home(self):
+    def return_home(self, *, skip_leave_check=False):
         if self.busy() or self.stack.currentWidget() is self.home:
             return
         owner = self.owner
-        if not owner.confirm_leave(self.return_home, continue_label='返回主页'):
+        if not skip_leave_check and not owner.confirm_leave(self.return_home, continue_label='返回主页'):
             return
         self.sidebar_visible = not owner.page_sidebar.isHidden()
         old = owner.scroll.takeWidget()
@@ -114,11 +111,11 @@ class DesktopWorkspace(QObject):
             source = QFileDialog.getExistingDirectory(self.owner, '导入文件夹 · 保留两级分类')
         if source:self.import_ntb_files([source])
 
-    def import_ntb_files(self, paths):
+    def import_ntb_files(self, paths, *, include_note=False):
         if self.busy() or self.stack.currentWidget() is not self.home:
             return
         from ui.home.importing import BatchImportWorker, ntb_sources
-        paths = ntb_sources(paths)
+        paths = ntb_sources(paths, include_note=include_note)
         if not paths:
             return
         owner = self.owner
@@ -127,10 +124,10 @@ class DesktopWorkspace(QObject):
             parent = self.library.category_parents.get(key)
             parts = (self.library.categories[parent], name) if parent else (name,)
             names[tuple(part.casefold() for part in parts)] = parts
-        worker = BatchImportWorker(paths, owner, category_paths=names)
+        worker = BatchImportWorker(paths, owner, category_paths=names, include_note=include_note)
         self.importer = worker
         progress = QProgressDialog('正在准备导入…', '取消', 0, 100, owner)
-        progress.setWindowTitle('导入 NTB 笔记与文件夹')
+        progress.setWindowTitle('导入笔记')
         progress.setWindowModality(Qt.WindowModality.WindowModal)
         progress.setMinimumDuration(300)
         progress.setAutoClose(False);progress.setAutoReset(False)
@@ -175,7 +172,17 @@ class DesktopWorkspace(QObject):
             return
         owner = self.owner
         if not isinstance(source, (str, Path)):
-            source, _ = QFileDialog.getOpenFileName(owner, '导入笔记到本机笔记库', '', '笔记文件 (*.ntb *.note)')
+            from ui.ne_import_dialog import choose_import_paths
+            paths=choose_import_paths(owner)
+            if not paths:return
+            if len(paths)>1 or Path(paths[0]).is_dir():
+                self.import_sources(paths)
+                return
+            source=paths[0]
+        if not source:return
+        if Path(source).is_dir():
+            self.import_sources((source,))
+            return
         if not source:
             return
         if not owner.confirm_leave(lambda: self.import_note(source), continue_label='导入笔记'):
@@ -209,3 +216,13 @@ class DesktopWorkspace(QObject):
         from ui.ne_menus import refresh_menu_state
         refresh_menu_state(owner)
         worker.start()
+
+    def import_sources(self, paths):
+        """Use the established batch path after safely leaving an open note."""
+        if self.busy():return
+        paths=tuple(paths)
+        if not self.owner.confirm_leave(lambda:self.import_sources(paths),continue_label='导入笔记'):return
+        if self.stack.currentWidget() is not self.home:
+            self.return_home(skip_leave_check=True)
+            if self.stack.currentWidget() is not self.home:return
+        self.import_ntb_files(paths,include_note=True)

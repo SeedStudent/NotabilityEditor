@@ -26,6 +26,7 @@ class PdfNoteCanvas(EditingMixin, QWidget):
     selectionChanged = pyqtSignal(int)
     pagesChanged = pyqtSignal(int)
     firstPaintReady = pyqtSignal()
+    inkPreviewChanged = pyqtSignal()
     CACHE_BYTES = 64 * 1024 * 1024
     MAX_RENDER_PIXELS = 4_000_000
 
@@ -115,9 +116,15 @@ class PdfNoteCanvas(EditingMixin, QWidget):
             path_bounds=render_index.path_bounds
             self._ink_render_bounds=render_index.render_bounds
         else:path_bounds=register_layers(self)
-        if not self.local_ink:
+        if indexed and render_index.spill is not None:
+            self.spill_ink=render_index.spill
+        elif not self.local_ink:
             self.spill_ink=map_cross_page_ink(self.ink,self.note_height,self.page_count,path_bounds=path_bounds)
         del path_bounds
+        from images.ne_sticky import restore as restore_sticky_notes
+        restore_sticky_notes(self)
+        from images.ne_rich_restore import restore as restore_rich
+        restore_rich(self)
         self.selected_image=None
         self._image_drag=None
         self._image_resize_drag=None
@@ -166,6 +173,31 @@ class PdfNoteCanvas(EditingMixin, QWidget):
         finally:
             painter.restore()
 
+    def paintConnectors(self,painter,page,target):
+        """Draw connectors independently from note PNGs, in page coordinates."""
+        from images import ne_sticky as notes
+        from images import ne_connector_model as connectors
+        items=connectors.page_items(self,page)
+        if not items:return
+        nw,nh=self.editPageSize(page)
+        painter.save()
+        try:
+            painter.setClipRect(target,Qt.ClipOperation.IntersectClip)
+            painter.translate(target.left(),target.top())
+            painter.scale(target.width()/nw,target.height()/nh)
+            for item in items:
+                records=notes.arrow_records(item['sticky']['arrow'])
+                for index,raw in enumerate(records):
+                    if isinstance(raw,str):
+                        _,paths=notes.layout(records,item['width'],item['height'])
+                        vertices=[(item['x']+x,item['y']+y) for x,y in paths[index]]
+                        connectors.draw_vertices(painter,vertices,{'color':item['sticky']['color'],'width':2.,'end_cap':'arrow'})
+                        continue
+                    start,end=connectors.page_points(self,page,item,index)
+                    connectors.draw(painter,start,end,connectors.options(item,index))
+        finally:
+            painter.restore()
+
     def nativeImagePage(self,page):
         # Source event IDs belong to stable original pages. Copies have no
         # independent native IDs until saved and reopened.
@@ -190,8 +222,10 @@ class PdfNoteCanvas(EditingMixin, QWidget):
             info['page']=saved['page']
         for ident,raw in other_layers.items():
             self.official_image_edits.layer_items[ident]["raw"].update(raw)
+        self.official_image_edits.refresh_layer_candidates()
         self.syncNativeImagePages()
         self.selected_image=None
+        self.selected_connector=None
         self.clearCache();self.update()
 
     def syncNativeImagePages(self):
@@ -219,6 +253,7 @@ class PdfNoteCanvas(EditingMixin, QWidget):
         self.content_cache.image_drag.clear()
         self._image_history_before=None
         self._image_drag=None;self._image_resize_drag=None
+        self._sticky_tap_origin=None
         if before is None:return
         if cancel:self.restoreImageState(before)
         else:self.edits.record_external(before,self.imageState(),self.restoreImageState)
@@ -234,7 +269,11 @@ class PdfNoteCanvas(EditingMixin, QWidget):
         if identifier.startswith(NATIVE_IMAGE_PREFIX):
             return self.official_image_edits.move(self.nativeImagePage(page),identifier,x,y)
         key=self.edits.page_key(page) if hasattr(self.edits,'page_key') else page
-        return self.image_layers.move(key,identifier,x,y)
+        changed=self.image_layers.move(key,identifier,x,y)
+        if changed:
+            from images.ne_connector_model import refresh
+            refresh(self)
+        return changed
 
     def moveEditableImageToPage(self,page,target,identifier,x,y):
         if not 0<=target<self.page_count:return False
@@ -281,19 +320,38 @@ class PdfNoteCanvas(EditingMixin, QWidget):
         return self.moveSelectedInkToPage(target)
 
     def imageGeometryChanged(self,page,target,before,after):
+        from images.ne_connector_model import refresh
+        refresh(self)
+        self.clearCache()
         pages={page,target}
+        # Connectors are page-level now: their old pixels can sit far outside
+        # the note rectangle, so a note-only damage rect leaves staircase
+        # ghosts while dragging. Repaint the whole owning page instead.
+        connected={p for p in pages if self.pageHasConnectors(p)}
+        if page!=target and before is not None:connected.add(page)
+        for p in connected:
+            dw,dh=self.draw_sizes[p]
+            self.update(QRectF((self.width()-dw)/2-48,self.pageTop(p)-48,
+                               dw+96,dh+96).toAlignedRect())
         # PDF/paper backgrounds contain no editable images and remain valid.
         for key in list(self.cache):
             if key[0] in pages and not key[4]:
                 self.cache_bytes-=self.cache.pop(key).sizeInBytes()
         self.content_cache.invalidate_pages(pages)
         for index,item in ((page,before),(target,after)):
-            if item is None:continue
+            if item is None or index in connected:continue
             dw,dh=self.draw_sizes[index];nw,nh=self.editPageSize(index)
             rect=QRectF((self.width()-dw)/2+item['x']*dw/nw,
                         self.pageTop(index)+item['y']*dh/nh,
                         item['width']*dw/nw,item['height']*dh/nh)
             self.update(rect.adjusted(-12,-12,12,12).toAlignedRect())
+
+    def pageHasConnectors(self,page):
+        """True when any note on this page owns a page-level connector."""
+        from images import ne_connector_model as connectors
+        from images import ne_sticky as notes
+        return any(notes.arrow_records(item['sticky']['arrow'])
+                   for item in connectors.page_items(self,page))
 
     def resizeEditableImage(self,page,identifier,box):
         before=self.editableImageItem(page,identifier)
@@ -308,24 +366,41 @@ class PdfNoteCanvas(EditingMixin, QWidget):
         return changed
 
     def paintImageSelection(self,painter,page,target):
-        if self.edit_tool!='image' or not self.selected_image or self.selected_image[0]!=page:return
+        if self.edit_tool not in ('image','sticky') or not self.selected_image or self.selected_image[0]!=page:return
         item=self.editableImageItem(page,self.selected_image[1])
         if not item:return
+        from images import ne_connector_model as connectors
+        connection=connectors.selected(self)
+        if connection:
+            r=connection[2];start,end=connectors.page_points(self,page,item,connection[1])
+            nw,nh=self.editPageSize(page);painter.save()
+            painter.setClipRect(target,Qt.ClipOperation.IntersectClip)
+            painter.translate(target.left(),target.top());painter.scale(target.width()/nw,target.height()/nh)
+            path=connectors.route(start,end,r['path'],r['direction'],r.get('target_side'),r.get('bends'))
+            painter.setPen(QPen(QColor(67,120,255,65),r['width']+6));painter.setBrush(Qt.BrushStyle.NoBrush);painter.drawPath(path)
+            painter.setBrush(QColor('white'));painter.setPen(QPen(QColor('#4378ff'),1.5))
+            for px,py in (start,end):painter.drawEllipse(QRectF(px-4,py-4,8,8))
+            painter.restore();return
         nw,nh=self.editPageSize(page)
         painter.save()
         try:
-            painter.setPen(QPen(QColor('#f59e0b' if item['locked'] else '#2563eb'),2,Qt.PenStyle.DashLine))
+            painter.setPen(QPen(QColor('#4378ff' if 'sticky' in item else '#f59e0b' if item['locked'] else '#2563eb'),2,Qt.PenStyle.SolidLine if 'sticky' in item else Qt.PenStyle.DashLine))
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.setClipRect(target,Qt.ClipOperation.IntersectClip)
             rect=QRectF(target.left()+item['x']*target.width()/nw,
                         target.top()+item['y']*target.height()/nh,
                         item['width']*target.width()/nw,item['height']*target.height()/nh)
+            if 'sticky' in item:
+                from images.ne_sticky import layout
+                (bx,by,bw,bh),_=layout(item['sticky']['arrow'],item['width'],item['height'])
+                rect=QRectF(rect.left()+bx*target.width()/nw,rect.top()+by*target.height()/nh,bw*target.width()/nw,bh*target.height()/nh)
             painter.drawRect(rect)
-            if not item['locked'] and self.edit_tool=='image':
+            if not item['locked'] and self.edit_tool in ('image','sticky'):
                 painter.setBrush(QColor('#2563eb'))
                 painter.setPen(QPen(QColor('white'),1))
                 for cx,cy in image_corners(rect.left(),rect.top(),rect.width(),rect.height()).values():
-                    painter.drawRect(QRectF(cx-4.5,cy-4.5,9,9))
+                    if 'sticky' in item:painter.drawEllipse(QRectF(cx-5.5,cy-5.5,11,11))
+                    else:painter.drawRect(QRectF(cx-4.5,cy-4.5,9,9))
         finally:painter.restore()
 
     def imagePagePoint(self,page,position):
@@ -337,14 +412,18 @@ class PdfNoteCanvas(EditingMixin, QWidget):
                 (position.y()-self.pageTop(page))*nh/dh)
 
     def hitImageResizeHandle(self,position):
-        if self.edit_tool!='image' or not self.selected_image:return None
+        if self.edit_tool not in ('image','sticky') or not self.selected_image:return None
         page,identifier=self.selected_image
         item=self.editableImageItem(page,identifier)
         if item is None or item['locked']:return None
         dw,dh=self.draw_sizes[page]
         left=(self.width()-dw)/2
         nw,nh=self.editPageSize(page)
-        for corner,(cx,cy) in image_corners(item['x'],item['y'],item['width'],item['height']).items():
+        x,y,w,h=(item[k] for k in ('x','y','width','height'))
+        if 'sticky' in item:
+            from images.ne_sticky import layout
+            (bx,by,w,h),_=layout(item['sticky']['arrow'],w,h);x+=bx;y+=by
+        for corner,(cx,cy) in image_corners(x,y,w,h).items():
             sx=left+cx*dw/nw
             sy=self.pageTop(page)+cy*dh/nh
             if abs(position.x()-sx)<=10 and abs(position.y()-sy)<=10:
@@ -358,6 +437,14 @@ class PdfNoteCanvas(EditingMixin, QWidget):
         key=self.edits.page_key(page) if hasattr(self.edits,'page_key') else page
         layer=self.image_layers._page(key)
         records={item['id']:item for item in layer['images']}
+        if self.edit_tool=='sticky':
+            for identifier in reversed(layer['stack']):
+                item=records.get(identifier)
+                if item and 'sticky' in item:
+                    from images.ne_connector_model import body
+                    bx,by,bw,bh=body(item)
+                    if bx<=x<=bx+bw and by<=y<=by+bh:return page,identifier,(x,y)
+            return None
         anchor=layer['stack'].index('ink')
         for identifier in reversed(layer['stack'][anchor+1:]):
             item=records[identifier]
@@ -387,6 +474,25 @@ class PdfNoteCanvas(EditingMixin, QWidget):
             item=records[identifier]
             if item['x']<=x<=item['x']+item['width'] and item['y']<=y<=item['y']+item['height']:
                 return page,identifier,(x,y)
+        return None
+
+    def stickyHitImage(self,position,tolerance=0):
+        """Hit a sticky, optionally inside a small band around its body."""
+        hit=self.hitImage(position)
+        if hit or self.edit_tool!='sticky' or tolerance<=0:return hit
+        located=self.pointOnPage(position)
+        if located is None:return None
+        page,(x,y)=located
+        key=self.edits.page_key(page) if hasattr(self.edits,'page_key') else page
+        layer=self.image_layers._page(key)
+        records={item['id']:item for item in layer['images']}
+        from images.ne_connector_model import body
+        for identifier in reversed(layer['stack']):
+            item=records.get(identifier)
+            if item and 'sticky' in item:
+                bx,by,bw,bh=body(item)
+                if bx-tolerance<=x<=bx+bw+tolerance and by-tolerance<=y<=by+bh+tolerance:
+                    return page,identifier,(x,y)
         return None
 
     def addImage(self,blob,width_px,height_px,page):
@@ -420,6 +526,8 @@ class PdfNoteCanvas(EditingMixin, QWidget):
                 item=model.item(key,identifier)
                 changed=model.lock(key,identifier,not item['locked']) if item else False
         elif operation=='delete':
+            from images.ne_connector_model import remove_for_entity
+            remove_for_entity(self,page,identifier)
             changed=(self.official_image_edits.remove(self.nativeImagePage(page),identifier)
                      if identifier.startswith(NATIVE_IMAGE_PREFIX) else model.remove(key,identifier))
             if changed:self.selected_image=None
@@ -427,6 +535,8 @@ class PdfNoteCanvas(EditingMixin, QWidget):
             changed=(self.official_image_edits.layer(self.nativeImagePage(page),identifier,operation)
                      if identifier.startswith(NATIVE_IMAGE_PREFIX) else model.layer(key,identifier,operation))
         if changed:
+            from images.ne_connector_model import refresh
+            refresh(self)
             self.edits.record_external(before,self.imageState(),self.restoreImageState)
             self.clearCache();self.editsChanged.emit();self.update()
         return changed
@@ -463,6 +573,8 @@ class PdfNoteCanvas(EditingMixin, QWidget):
             self.tops.append(top)
             top += height + gap
         self.setFixedSize(max(w for w,h in self.draw_sizes) + 32, top - gap + 12)
+        editor=getattr(self,'_sticky_inline',None)
+        if editor is not None:editor.sync_geometry()
         self.clearCache()
         self._syncBrushCursor()
         self.update()
@@ -697,6 +809,7 @@ class PdfNoteCanvas(EditingMixin, QWidget):
                 self.paintInsertedImages(painter,page,QRectF(0,0,size.width(),size.height()),front=False)
                 from rendering.ne_mixed_layers import paint_native_scene
                 paint_native_scene(self,painter,page,QRectF(0,0,size.width(),size.height()),include_ink=False,include_text=include_native_text)
+                self.paintConnectors(painter,page,QRectF(0,0,size.width(),size.height()))
 
         finally:
             painter.end()
@@ -800,6 +913,16 @@ class PdfNoteCanvas(EditingMixin, QWidget):
         gpu=getattr(self,'_gpu_view',None)
         if gpu and gpu.active:gpu.refresh(*args)
         else:super().update(*args)
+        edits=getattr(self,'edits',None)
+        if edits is not None:
+            core=edits.core if hasattr(edits,'core') else edits
+            pending=core.pending
+            points=pending['points'] if pending else ()
+            signature=(core.token,core.cursor,id(pending) if pending else None,
+                       len(points),points[-1] if points else None)
+            if signature!=getattr(self,'_preview_signature',None):
+                self._preview_signature=signature
+                self.inkPreviewChanged.emit()
 
     def paintVisible(self,painter,rect,dpr,*,strict=False):
         """Shared raster/OpenGL composition in unchanged canvas coordinates."""
@@ -829,6 +952,7 @@ class PdfNoteCanvas(EditingMixin, QWidget):
                     else:
                         self.content_cache.paint(self,painter,page,target,dpr)
                         painted=True
+                    self.paintConnectors(painter,page,target)
                     if self.show_ink:
                         self.paintSelectionOverlay(painter,page,target)
                     self.paintImageSelection(painter,page,target)
@@ -850,6 +974,7 @@ class PdfNoteCanvas(EditingMixin, QWidget):
             try:
                 self.paintEraserCursor(painter)
                 self.paintBrushCursor(painter)
+                self.paintStickyCreatePreview(painter)
             except Exception as exc:
                 diagnostic_exception('paint tool cursor',exc)
                 if strict:raise

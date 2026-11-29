@@ -6,6 +6,16 @@ from PyQt6.QtWidgets import QApplication
 
 
 class EditorView(QObject):
+    _EVENT_TYPES=frozenset((QEvent.Type.KeyPress,QEvent.Type.UngrabMouse,QEvent.Type.Resize,
+        QEvent.Type.Move,QEvent.Type.Show,QEvent.Type.Hide,QEvent.Type.Close,
+        QEvent.Type.ApplicationDeactivate,QEvent.Type.ApplicationActivate,
+        QEvent.Type.WindowDeactivate,QEvent.Type.WindowActivate,
+        QEvent.Type.Enter,QEvent.Type.Leave,QEvent.Type.MouseButtonPress,
+        QEvent.Type.MouseButtonDblClick,QEvent.Type.MouseMove,
+        QEvent.Type.MouseButtonRelease,QEvent.Type.Wheel,
+        QEvent.Type.TabletPress,QEvent.Type.TabletMove,QEvent.Type.TabletRelease,
+        QEvent.Type.TouchBegin,QEvent.Type.TouchUpdate,QEvent.Type.TouchEnd,QEvent.Type.TouchCancel))
+
     def __init__(self, owner):
         super().__init__(owner)
         self.owner = owner
@@ -31,6 +41,10 @@ class EditorView(QObject):
         self.fullscreen_toolbar = FullscreenToolbar(self)
         self.bar = self.fullscreen_toolbar.bar
         self.bar.hide()
+        from ui.ne_image_actions import ImageActions
+        self.image_toolbar = ImageActions(self)
+        from ui.ne_sticky_actions import StickyActions
+        self.sticky_toolbar = StickyActions(self)
         owner.scroll.viewport().setAttribute(Qt.WidgetAttribute.WA_AcceptTouchEvents)
         owner.scroll.viewport().setMouseTracking(True)
         self.cursor_refresh = QTimer(self)
@@ -103,6 +117,8 @@ class EditorView(QObject):
         self.action.setIcon(tool_icon('collapse' if entering else 'expand'))
         self.action.setToolTip(self.action.text())
         self.fullscreen_button.setAccessibleName(self.action.text())
+        self.image_toolbar.sync()
+        self.sticky_toolbar.sync()
         self.restore_anchor()
 
     def leave(self):
@@ -157,14 +173,53 @@ class EditorView(QObject):
         if hasattr(c, 'pointOnPage'):return c.pointOnPage(QPointF(local)) is None
         return not c.rect().contains(local)
 
+    def wake_sticky(self,event,obj):
+        """Open the note editor wherever the second click of a double-click lands.
+
+        The floating bar, its edge arrows and the resize handles are separate
+        widgets above the canvas, so a genuine double-click on a note could be
+        swallowed by them. This runs for the whole editor window and acts only
+        when the pointer is over the note itself.
+        """
+        from PyQt6.QtWidgets import QAbstractButton,QScrollBar
+        c=self.owner.canvas
+        if c is None or sip.isdeleted(c) or getattr(c,'edit_tool',None)!='sticky':return False
+        if event.button()!=Qt.MouseButton.LeftButton:return False
+        if not obj.isWidgetType() or obj.window() is not self.owner:return False
+        if isinstance(obj,(QAbstractButton,QScrollBar)):return False
+        editor=getattr(c,'_sticky_inline',None)
+        if (editor is not None and not sip.isdeleted(editor)
+                and (obj is editor or editor.isAncestorOf(obj))):return False
+        if QApplication.activeModalWidget() is not None:return False
+        viewport=self.owner.scroll.viewport()
+        local=viewport.mapFromGlobal(event.globalPosition().toPoint())
+        if not viewport.rect().contains(local):return False
+        position=QPointF(c.mapFrom(viewport,local))
+        hit=c.stickyHitImage(position,24) if hasattr(c,'stickyHitImage') else None
+        if not hit:return False
+        item=c.editableImageItem(hit[0],hit[1])
+        if not item or item.get('locked'):return False
+        c.finishGesture();c.selected_image=(hit[0],hit[1])
+        from ui.ne_sticky_inline import begin_edit
+        # Opening a rich editor runs a modal loop; defer so the double-click
+        # event finishes dispatching before any nested event loop starts.
+        QTimer.singleShot(0,lambda:None if sip.isdeleted(c) else begin_edit(c))
+        return True
+
     def eventFilter(self, obj, event):
-        o = self.owner
         t = event.type()
+        if t not in self._EVENT_TYPES:return False
+        o = self.owner
         toolbar=self.fullscreen_toolbar
+        if t in (QEvent.Type.MouseButtonRelease,QEvent.Type.Wheel):toolbar.settings_event(obj,event)
+        if obj is toolbar.bar and t in (QEvent.Type.Resize,QEvent.Type.Move,QEvent.Type.Show,QEvent.Type.Hide):
+            toolbar.schedule_geometry()
         if t==QEvent.Type.KeyPress and event.key()==Qt.Key.Key_Escape and toolbar.cancel_drag():return True
+        if t==QEvent.Type.KeyPress and event.key()==Qt.Key.Key_Escape and toolbar.popup.isVisible():
+            toolbar.hide_settings();return True
         if t==QEvent.Type.UngrabMouse and obj is toolbar.grip:toolbar.cancel_drag()
         if obj is o and t==QEvent.Type.Resize:
-            toolbar.cancel_drag();toolbar.popup.hide()
+            toolbar.cancel_drag();toolbar.hide_settings()
         if t == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape and self.drag:
             self.cancel_drag();return True
         if t == QEvent.Type.ApplicationDeactivate or (obj is o and t == QEvent.Type.WindowDeactivate):
@@ -172,6 +227,7 @@ class EditorView(QObject):
             self.cursor_active = False
             self.cursor_refresh.stop()
             toolbar.cancel_drag()
+            toolbar.hide_settings()
             self.cancel_drag()
             if o.canvas is not None and hasattr(o.canvas, '_moveHover'):o.canvas._moveHover(None)
         if t == QEvent.Type.ApplicationActivate or (obj is o and t == QEvent.Type.WindowActivate):
@@ -194,6 +250,9 @@ class EditorView(QObject):
         c = o.canvas
         if c is None:return False
         viewport = o.scroll.viewport()
+        if t == QEvent.Type.MouseButtonDblClick and self.wake_sticky(event,obj):return True
+        if obj in (c,viewport) and t in (QEvent.Type.MouseButtonPress,QEvent.Type.TabletPress,QEvent.Type.TouchBegin):
+            toolbar.hide_settings()
         if obj in (c, viewport):
             if t in (QEvent.Type.Resize, QEvent.Type.Move, QEvent.Type.Show):
                 toolbar.sync_commands()
@@ -209,6 +268,7 @@ class EditorView(QObject):
         tablet = t in (QEvent.Type.TabletPress, QEvent.Type.TabletMove, QEvent.Type.TabletRelease)
         touch = t in (QEvent.Type.TouchBegin, QEvent.Type.TouchUpdate, QEvent.Type.TouchEnd, QEvent.Type.TouchCancel)
         if not (mouse or tablet or touch):return False
+        if self.drag is None and obj not in (c,viewport):return False
         if touch:
             points = event.points()
             if t == QEvent.Type.TouchCancel and self.drag and self.drag['kind'] == 'touch':

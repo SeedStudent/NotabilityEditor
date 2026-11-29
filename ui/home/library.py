@@ -1,4 +1,5 @@
 """Persistent references and categories; importing never overwrites the source."""
+from infrastructure.ne_diagnostics import operation as diagnostic_operation
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ from copy import deepcopy
 from contextlib import contextmanager
 from functools import wraps
 
+from infrastructure.ne_diagnostic_thread import DiagnosticQThread
 from PyQt6.QtCore import QSettings, QThread, pyqtSignal
 from settings.ne_recent_files import canonical_path, read_recent_files
 from .storage import (LibraryStore, validate_library, merge_library, LibraryConflictError,
@@ -23,6 +25,7 @@ def identity(path):
 
 def library_edit(method):
     @wraps(method)
+    @diagnostic_operation('library_transaction')
     def run(self, *args, **kwargs):
         with self.transaction():
             return method(self, *args, **kwargs)
@@ -48,6 +51,10 @@ class Library:
                 self.data = validate_library({})
         self._committed_data = deepcopy(self.data)
         try:
+            from .journal import FileJournal
+            with self.store.locked():
+                messages,_=FileJournal(self.store).recover(self)
+            if messages:self.storage_notice='\n'.join(dict.fromkeys(messages))
             changed = self.adopt_legacy_history()
             if (migrated or self.store.recovered or self.store.needs_compatibility_save) and not changed:
                 self.commit()
@@ -151,6 +158,8 @@ class Library:
         self.settings.sync()
         if self.settings.status() != QSettings.Status.NoError:
             self.storage_notice = '分类已保存到用户数据文件，旧版设置同步未完成。'
+        from .journal import FileJournal
+        FileJournal(self.store).retire(self.data['notes'])
 
     @contextmanager
     def transaction(self):
@@ -260,8 +269,8 @@ class Library:
 
 
 def library_directory():
-    base = Path(os.environ.get('LOCALAPPDATA') or Path.home() / '.local' / 'share')
-    return base / 'NotabilityEditor' / 'library'
+    from platform_integration.ne_paths import data_directory
+    return data_directory() / 'library'
 
 
 def category_directory(name='未分类'):
@@ -330,16 +339,26 @@ def copy_note(source, directory, progress=lambda value: None, cancelled=lambda: 
             raise ImportCancelled()
         while True:
             candidate = available_note_path(directory, source.name)
+            from .journal import FileJournal
+            journal=FileJournal(LibraryStore())
+            intent=None
             try:
-                if os.name == 'nt':
-                    os.rename(partial, candidate)  # Windows refuses an existing destination.
-                    target = candidate
-                else:
-                    os.link(partial, candidate)
-                    target = candidate
-                    partial.unlink()
+                # Serialize publication with startup reconciliation. Large byte
+                # copying remains outside the index lock and UI thread.
+                with LibraryStore().locked():
+                    intent=journal.begin_import(partial,candidate)
+                    if os.name == 'nt':
+                        os.rename(partial, candidate)  # Refuses an existing name.
+                        target = candidate
+                    else:
+                        os.link(partial, candidate)
+                        target = candidate
+                        partial.unlink()
+                    from core.ne_durable import sync_directory
+                    sync_directory(directory)
                 break
             except FileExistsError:
+                if intent:journal.finish(intent)
                 if cancelled():raise ImportCancelled()
         progress(100)
         return str(target)
@@ -349,7 +368,7 @@ def copy_note(source, directory, progress=lambda value: None, cancelled=lambda: 
         raise
 
 
-class ImportWorker(QThread):
+class ImportWorker(DiagnosticQThread):
     progress = pyqtSignal(int)
     ready = pyqtSignal(str)
     failed = pyqtSignal(str)
@@ -360,6 +379,7 @@ class ImportWorker(QThread):
         self.stop = threading.Event()
         self.result = None
 
+    @diagnostic_operation('import_worker')
     def run(self):
         try:
             self.result = copy_note(self.source, category_directory(), self.progress.emit, self.stop.is_set)

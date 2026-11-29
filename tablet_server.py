@@ -1,4 +1,4 @@
-"""NotabilityEditor 0.7.10-Beta local tablet service (relese channel)."""
+"""NotabilityEditor 0.8.0-Beta local tablet service."""
 from rewritten.backend.server import main
 
 if __name__ == '__main__':

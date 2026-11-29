@@ -11,11 +11,16 @@ from platform_integration.ne_install import (VERSION, data_directory, install_ap
 from core.ne_version import VersionDowngradeError
 from platform_integration.ne_windows import apply_default_associations, open_default_settings
 from ui.home.storage import library_index_path
+from platform_integration.ne_paths import application_bundle, log_directory
 
 
 def restart_process(note_path=None):
     process = QProcess()
-    if getattr(sys, 'frozen', False):
+    bundle = application_bundle() if sys.platform == 'darwin' and getattr(sys, 'frozen', False) else None
+    if bundle is not None:
+        process.setProgram('/usr/bin/open')
+        arguments = ['-n', '-a', str(bundle)]
+    elif getattr(sys, 'frozen', False):
         process.setProgram(sys.executable)
         arguments = []
     else:
@@ -52,6 +57,8 @@ def restart_viewer(owner):
 
 def register_current_application():
     """Shared registration action for Settings and the startup invitation."""
+    if sys.platform != 'win32':
+        raise RuntimeError('应用注册仅适用于 Windows。')
     exe = install_application()
     return exe, apply_default_associations(exe)
 
@@ -68,12 +75,13 @@ class ApplicationDialog(QDialog):
         form = QFormLayout()
         self.paths = {
             '当前程序': str(Path(sys.executable if getattr(sys, 'frozen', False) else __file__).resolve()),
-            '注册安装目录': str(install_directory()),
-            '应用数据与日志': str(data_directory()),
+            '安装目录': str(install_directory()),
+            '应用数据': str(data_directory()),
+            '日志目录': str(log_directory()),
             '分类与笔记索引': str(library_index_path()),
             '常用颜色与快捷键设置': QSettings('NotabilityEditor', 'NotabilityEditor').fileName(),
             'GPU 与日志设置': QSettings('NotabilityEditor', 'Display').fileName(),
-            '临时数据': 'Windows 临时目录；关闭笔记后清理',
+            '临时数据': '系统临时目录；关闭笔记后清理',
             '笔记文件': '存放在用户打开或另存为的位置，卸载时始终保留',
         }
         for name, value in self.paths.items():
@@ -90,13 +98,18 @@ class ApplicationDialog(QDialog):
                 initial = '检测到旧版本安装，当前版本尚未注册。注册会更新程序并设置默认应用。'
             else:
                 initial = '当前版本尚未注册。注册会安装程序并设置默认应用。'
+        elif sys.platform == 'darwin':
+            initial = '将 NotabilityEditor 拖入“应用程序”即可安装。应用数据与笔记保存在程序之外。'
         else:
             initial = '注册新版会自动替换已注册的旧版程序，迁移原有设置并保留笔记文件。'
-        self.status = QLabel(initial + '\n注册后可在 Windows“已安装的应用”中卸载，并选择是否删除应用设置。')
+        if sys.platform == 'win32':
+            initial += '\n注册后可在 Windows“已安装的应用”中卸载，并选择是否删除应用设置。'
+        self.status = QLabel(initial)
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
         self.register_button = QPushButton('注册并设为默认应用')
         self.register_button.setEnabled(sys.platform == 'win32' and bool(getattr(sys, 'frozen', False)))
+        self.register_button.setVisible(sys.platform == 'win32')
         self.register_button.clicked.connect(self.register)
         layout.addWidget(self.register_button)
         self.system_button = QPushButton('在 Windows 中确认默认应用')
@@ -104,12 +117,13 @@ class ApplicationDialog(QDialog):
         self.system_button.clicked.connect(open_default_settings)
         self.system_button.hide()
         layout.addWidget(self.system_button)
-        for label, path in (('打开注册安装目录', install_directory()), ('打开应用数据目录', data_directory())):
+        for label, path in (('打开安装目录', install_directory()), ('打开应用数据目录', data_directory())):
             button = QPushButton(label)
             button.clicked.connect(lambda checked=False, p=path: self.open_directory(p))
             layout.addWidget(button)
         windows = QPushButton('打开 Windows 已安装的应用')
         windows.setEnabled(sys.platform == 'win32')
+        windows.setVisible(sys.platform == 'win32')
         windows.clicked.connect(lambda: QDesktopServices.openUrl(QUrl('ms-settings:appsfeatures')))
         layout.addWidget(windows)
         close = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
@@ -147,6 +161,8 @@ def show_application_info(owner):
 
 
 def show_registration(owner):
+    if sys.platform != 'win32':
+        return
     dialog = ApplicationDialog(owner)
     dialog.setWindowTitle('注册应用到 Windows')
     dialog.exec()

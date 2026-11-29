@@ -46,3 +46,16 @@ release/
 
 # Local NTB working copies and recovery snapshots.
 .tablet-data/
+
+# Public macOS build inputs and README screenshots.
+!requirements-macos-arm64.txt
+!packaging/macos/NotabilityEditor.spec
+!docs/screenshots/*.png
+dist-macos/
+.venv-macos/
+*.dmg
+*.app/
+
+# Shipped application assets
+!assets/**/*.png
+!assets/*.png

@@ -24,8 +24,11 @@ MAX_IMAGES = 500
 
 
 def _valid_item(item):
-    if not isinstance(item, dict) or set(item) != {'id','asset','x','y','width','height','locked'}:
+    if not isinstance(item, dict) or set(item)-{'sticky'} != {'id','asset','x','y','width','height','locked'}:
         raise ValueError('图片记录字段不符合规范')
+    if 'sticky' in item:
+        from images.ne_sticky import validate
+        validate(item['sticky'])
     if not isinstance(item['id'],str) or len(item['id']) != 32 or any(c not in '0123456789abcdef' for c in item['id']):
         raise ValueError('图片编号不合法')
     if not isinstance(item['asset'],str) or len(item['asset'])!=64 or any(c not in '0123456789abcdef' for c in item['asset']):
@@ -151,6 +154,10 @@ class ImageLayers:
                 return False
         keys=('x','y','width','height')
         if all(abs(item[k]-candidate[k])<1e-8 for k in keys):return False
+        if 'sticky' in item:
+            size=item['sticky']['size']*candidate['width']/item['width']
+            if not 8<=size<=72:return False
+            item['sticky']=dict(item['sticky'],size=size)
         for k in keys:item[k]=candidate[k]
         return True
 
@@ -200,6 +207,11 @@ class ImageLayers:
         mapping={item['id']:uuid.uuid4().hex for item in old['images']}
         new=copy.deepcopy(old)
         for item in new['images']:item['id']=mapping[item['id']]
+        for item in new['images']:
+            for arrow in item.get('sticky',{}).get('arrow',[]):
+                if isinstance(arrow,dict) and 'target_id' in arrow:
+                    if arrow['target_id'] in mapping:arrow['target_id']=mapping[arrow['target_id']]
+                    else:arrow.pop('target_id',None);arrow.pop('target_side',None);arrow.pop('target_pos',None)
         new['stack']=[mapping.get(identifier,identifier) for identifier in old['stack']]
         self.pages[target_key]=new
 
@@ -241,7 +253,8 @@ def rewrite_archive(source,target,pages,assets,*,cancelled=lambda:False,before_c
                 if cancelled():
                     from formats.ne_loader import LoadCancelled
                     raise LoadCancelled()
-                if info.filename.startswith(PREFIX):continue
+                from images.ne_sticky import MANIFEST as STICKY_MANIFEST
+                if info.filename.startswith(PREFIX) or (native and info.filename==STICKY_MANIFEST):continue
                 if native and info.filename=='noteBundle':
                     output.writestr(info,bundle)
                     continue

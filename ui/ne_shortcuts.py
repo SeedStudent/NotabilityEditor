@@ -1,4 +1,5 @@
 """Shortcut recording, conflict checks, QSettings persistence and QAction binding."""
+import sys
 from PyQt6.QtCore import Qt, QSettings
 from PyQt6.QtGui import QKeySequence
 from PyQt6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
@@ -17,6 +18,12 @@ def normalize(text):
 
 def normalize_binding(binding):
     return ';'.join(filter(None, (normalize(item) for item in binding.split(';'))))
+
+
+def display_binding(binding):
+    return ' / '.join(QKeySequence.fromString(item, QKeySequence.SequenceFormat.PortableText)
+                      .toString(QKeySequence.SequenceFormat.NativeText)
+                      for item in binding.split(';') if item)
 
 
 def key_from_event(event):
@@ -46,9 +53,10 @@ class ShortcutManager:
             if value is not None:
                 self.bindings[key] = normalize_binding(str(value))
         # A newly introduced default must not displace a user's existing G binding.
-        if (self.settings.value('shortcuts/shape', None) is None
-                and find_conflict(self.bindings, 'shape', self.bindings['shape'])):
-            self.bindings['shape'] = ''
+        for key in ('shape','tape'):
+            if (self.settings.value('shortcuts/'+key, None) is None
+                    and find_conflict(self.bindings, key, self.bindings[key])):
+                self.bindings[key] = ''
         # Safeguard imported or manually modified registry values.
         for key in SPECS:
             if find_conflict(self.bindings, key, self.bindings[key]):
@@ -71,12 +79,12 @@ class ShortcutManager:
             'fit': owner.fit_action, 'goto': owner.goto_action,
             'sidebar': owner.page_toggle_action, 'help': owner.help_action,
         }
-        actions.update({key: owner.tools[key] for key in ('draw', 'highlight', 'shape', 'erase', 'select', 'image', 'read')})
+        actions.update({key: owner.tools[key] for key in ('draw', 'highlight', 'tape', 'shape', 'erase', 'select', 'image', 'read')})
         for name, action in actions.items():
             shortcuts = [QKeySequence.fromString(s, QKeySequence.SequenceFormat.PortableText)
                          for s in self.bindings[name].split(';') if s]
             action.setShortcuts(shortcuts)
-        owner.editor_panel.page_button.setToolTip('页面管理（' + (self.bindings['sidebar'] or '未分配') + '）')
+        owner.editor_panel.page_button.setToolTip('页面管理（' + (display_binding(self.bindings['sidebar']) or '未分配') + '）')
 
     def save(self, bindings):
         for name, value in bindings.items():
@@ -141,7 +149,7 @@ class ShortcutsDialog(QDialog):
         for key, (category, label, _, _) in SPECS.items():
             if category not in groups:
                 groups[category] = QTreeWidgetItem(self.tree, [category, ''])
-            row = QTreeWidgetItem(groups[category], [label, self.bindings[key] or '未设置'])
+            row = QTreeWidgetItem(groups[category], [label, display_binding(self.bindings[key]) or '未设置'])
             row.setData(0, Qt.ItemDataRole.UserRole, key)
             self.rows[key] = row
         self.tree.expandAll()
@@ -176,8 +184,9 @@ class ShortcutsDialog(QDialog):
             QMessageBox.information(self, '请选择操作', '请先选中列表中的具体操作。')
             return
         shortcut = normalize(shortcut)
-        if shortcut in ('Alt+F4', 'Ctrl+Alt+Delete', 'Meta+L'):
-            QMessageBox.warning(self, '系统保留快捷键', '该组合键由 Windows 系统保留，请选择其他按键。')
+        reserved = ('Ctrl+Q', 'Ctrl+Tab', 'Ctrl+Space', 'Ctrl+Alt+Esc') if sys.platform == 'darwin' else ('Alt+F4', 'Ctrl+Alt+Delete', 'Meta+L')
+        if shortcut in reserved:
+            QMessageBox.warning(self, '系统保留快捷键', '该组合键由操作系统保留，请选择其他按键。')
             return
         conflict = find_conflict(self.bindings, key, shortcut)
         if conflict:
@@ -185,12 +194,12 @@ class ShortcutsDialog(QDialog):
                                 f'“{shortcut}”已被“{SPECS[conflict][1]}”使用。\n请先为该操作设置其他按键或清除绑定。')
             return
         self.bindings[key] = shortcut
-        self.rows[key].setText(1, shortcut or '未设置')
+        self.rows[key].setText(1, display_binding(shortcut) or '未设置')
 
     def restore_all(self):
         self.bindings = default_bindings()
         for key, row in self.rows.items():
-            row.setText(1, self.bindings[key] or '未设置')
+            row.setText(1, display_binding(self.bindings[key]) or '未设置')
 
     def accept_changes(self):
         self.manager.save(self.bindings)

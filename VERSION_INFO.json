@@ -1,6 +1,6 @@
 {
-  "version": "0.7.10-Beta",
-  "base_version": "0.7.10",
+  "version": "0.8.0-Beta",
+  "base_version": "0.8.0",
   "stage": "Beta",
   "channel": "relese",
   "internal_iteration": null,
@@ -13,15 +13,16 @@
     ],
     "relese_priority": "同一基础版本和 Beta 阶段下，relese 高于任意 v数字 内部版本，不设内部编号阈值。",
     "internal_priority": "v数字 按整数比较，例如 v10 > v9；不得按字符串字典序比较。",
-    "base_priority": "基础版本号优先，因此 0.8.0-Beta-v1 高于 0.7.10-Beta (relese)。",
+    "base_priority": "基础版本号优先，因此 0.8.0-Beta (relese) 高于 0.7.10-Beta (relese)。",
     "examples_ascending": [
       "0.7.9-Beta (relese)",
       "0.7.10-Beta-v9",
       "0.7.10-Beta (relese)",
-      "0.8.0-Beta-v1"
+      "0.8.0-Beta-v19",
+      "0.8.0-Beta (relese)"
     ]
   },
-  "description": "由 v9 定版的正式发布版，包含图形绘制、选区缩放、全屏工具栏及两级分类文件夹导入",
+  "description": "0.8.0 系列正式发布版，包含可编辑便签、Markdown 双模式富文本和独立页面层原生连接线",
   "windows_registration_policy": "注册或安装前比较已安装和已注册版本；同基础版本 relese 高于所有内部 v数字，旧版本不能覆盖较新版本。",
   "product_name": "NotabilityEditor",
   "legacy_product_names": [
@@ -86,6 +87,20 @@
         "upload_bytes": 2147483648,
         "page_count": 500
       }
+    },
+    "macos": {
+      "entry": "main.py",
+      "architecture": "arm64",
+      "minimum_system": "14.0",
+      "bundle_identifier": "io.github.SeedStudent.NotabilityEditor",
+      "package": "DMG containing NotabilityEditor.app; drag to Applications",
+      "data_directory": "~/Library/Application Support/NotabilityEditor",
+      "logs": "~/Library/Logs/NotabilityEditor",
+      "documents": [
+        "ntb",
+        "note"
+      ],
+      "signing": "ad-hoc unless a Developer ID signing identity is supplied"
     }
   },
   "module_prefix": "ne_",
@@ -105,7 +120,7 @@
       2
     ],
     "paper_texture_preview": "旧式纹理使用底色近似；原始纸张设置在 NTB 中保留不变。",
-    "version_policy": "0.7.10-Beta 为 relese 正式发布版；基础版本优先，同基础版本 relese 高于任意内部版本，内部编号按整数比较。"
+    "version_policy": "0.8.0-Beta 为 relese 正式发布版；基础版本优先，同基础版本 relese 高于任意内部版本，内部编号按整数比较。"
   },
   "seamless_pages": {
     "revision": "2026-10-29",
@@ -122,7 +137,7 @@
     ],
     "undo": "一次绘制或擦除的所有跨页改动可一次撤销或重做",
     "storage": "按原生页面边界拆分，保留接缝笔宽；关闭衔接后仍按页显示和保存",
-    "version_policy": "0.7.10-Beta 为 relese 正式发布版；基础版本优先，同基础版本 relese 高于任意内部版本，内部编号按整数比较。"
+    "version_policy": "0.8.0-Beta 为 relese 正式发布版；基础版本优先，同基础版本 relese 高于任意内部版本，内部编号按整数比较。"
   },
   "smart_interpolation": {
     "revision": "2026-11-01",
@@ -227,8 +242,8 @@
     "save_snapshot": "immutable shared components; mutable writer input created on worker",
     "migration_scope": "document history and save values; existing Qt adapters retained"
   },
-  "release_date": "2026-11-07",
-  "created_date": "2026-11-07",
+  "release_date": null,
+  "created_date": "2026-11-09",
   "provenance": {
     "source_version": "0.7.9-Beta-v4",
     "released_baseline": "0.7.8-Beta",
@@ -269,7 +284,7 @@
     "command_line_open": "Continue opening the requested note after the startup dialog closes",
     "legacy_global_opt_out": "Preserved but ignored because it contains no version attribution"
   },
-  "updated_date": "2026-11-05",
+  "updated_date": "2026-11-09",
   "maintenance_fixes": {
     "library": "Process lock, three-way index merge, explicit conflict errors and serialized file operations with rollback",
     "recovery": "Report damaged or unsupported snapshots and missing baselines/assets; preserve raw files and offer healthy sessions",
@@ -278,14 +293,14 @@
     "ui": "Retain existing styles, colors, layouts, buttons and menus"
   },
   "update_check": {
-    "revision": "2026-11-06",
+    "revision": "2026-11-09",
     "repository": "https://github.com/SeedStudent/NotabilityEditor",
     "menus": [
       "设置 → 检查更新…",
       "帮助 → 检查更新…"
     ],
-    "trigger": "Explicit menu click or manual recheck only; no startup requests",
-    "source": "Published GitHub Releases including prereleases; REST API with official repository Atom feed fallback",
+    "trigger": "First launch of each local calendar day after startup notices; explicit menu click or manual recheck remains available",
+    "source": "Published GitHub and Gitee Releases including prereleases; independent parallel requests, GitHub REST API with official Atom fallback, Gitee REST API",
     "api_failure_policy": "Switch to official Releases feed on API failure; remaining retries use the feed instead of repeatedly hitting a failed API",
     "feed_validation": "Require Atom namespace, exact repository identity and official release tag links; invalid/error pages never mean up to date",
     "feed_completeness": "A valid recent feed succeeds for newer, equal and older entries; retain the coverage marker in metadata. API and feed share the same visible result wording.",
@@ -295,9 +310,11 @@
     "request_timeout_ms": 8000,
     "overall_timeout_ms": 25000,
     "failure_text": "获取失败",
-    "presentation": "When a higher version is returned, show 发现新版本; otherwise show 当前已是最新版本. Network failures show 获取失败 with a visible reason.",
+    "presentation": "Compare version keys across both repositories, prefer Gitee on ties. Automatic checks notify only for newer releases; manual checks disclose incomplete checks without provider names. The release button opens a chooser with both official GitHub and Gitee release links.",
     "network": "Asynchronous QtNetwork with a total deadline; Windows Schannel when available, certificate verification preserved, HTTP/1.1 compatibility; closing cancels requests and all timers, including cancellation inside progress callbacks",
-    "download": "Always-enabled 前往发布页 button opens the project Releases page during checking, success or failure; no automatic download or installation"
+    "download": "User opens the selected official release tag page; same version prefers Gitee. No automatic download or installation.",
+    "gitee_repository": "https://gitee.com/archer2263/NotabilityEditor",
+    "gitee_api": "https://gitee.com/api/v5/repos/archer2263/NotabilityEditor/releases"
   },
   "free_software_notice": {
     "revision": "2026-11-03",
@@ -428,7 +445,7 @@
     "drag": "Drag note bodies to sidebar categories or group headers; checkbox drags retain rubber-band selection. Internal payload and source are verified.",
     "context_menu": "Right-click blank sidebar space to create a root category; right-click a root to select it and create a child."
   },
-  "based_on": "0.7.10-Beta-v9",
+  "based_on": "0.8.0-Beta-v2",
   "shape_tools": {
     "tools": [
       "line",
@@ -477,13 +494,14 @@
     ],
     "default": "bottom",
     "remember": "view/fullscreen_toolbar_position",
-    "preference": "设置 → 全屏工具栏位置；菜单选择与拖动停靠共用偏好，退出及重启后沿用最后位置",
+    "preference": "全屏工具栏位置按钮或拖动握柄；四向停靠及位置记忆保持可用",
     "tools": "八种工具共用原有 QAction；大图标、中文标签、选中高亮与至少 44 个逻辑像素点击区域",
-    "settings": "当前工具设置入口紧邻绘图工具，复用原有工具设置，按需展开并在退出全屏后恢复常规工具栏",
+    "settings": "一、二级菜单连成同一块工具栏，仅点击工具或设置入口展开，悬停、聚焦及快捷键切换均不自动展开；颜色、预设、模式等完成选择后收起，数值输入确认后收起，输入期间保持显示；画布鼠标、触控笔或触摸开始也立即收起二级设置，保留主工具栏且第一笔不丢失；支持四向停靠，Esc 先收起，退出全屏恢复普通设置栏。 顶部、底部为横向两行，左右侧为合并的竖向工具与设置。",
     "overflow": "短屏或窄屏允许沿工具栏方向滚动，位置与退出按钮保持可用",
     "side": "64 逻辑像素窄侧栏，至少 44×44 点击区域，设置按需展开",
     "drag": "拖动握柄时只绘制虚线停靠预览；松开后保存位置，Esc 或移出窗口取消",
-    "side_commands": "侧边模式将撤销、重做、保存和页面管理集中放置在画布右上角；顶部和底部模式将这四个按钮固定在工具栏右侧"
+    "side_commands": "侧边模式将撤销、重做、保存和页面管理集中放置在画布右上角；顶部和底部模式将这四个按钮固定在工具栏右侧",
+    "menu_performance": "复用统一工具栏容器和固定样式，合并几何刷新，工具切换通过事件循环批量写入偏好，退出时同步。"
   },
   "home_batch_import": {
     "trigger": "首页拖入多个本地 NTB 文件或文件夹，或使用导入文件夹按钮",
@@ -495,5 +513,121 @@
     "execution": "后台逐份复制与校验，成功加入笔记库后留在首页",
     "cancel": "保留已导入笔记，取消当前及后续文件",
     "failures": "单份失败继续处理其他文件，结束显示汇总与失败详情"
+  },
+  "eraser_background_quality": {
+    "revision": "2026-11-09",
+    "fix": "擦除中与静止画面使用一致的内容栅格尺寸和图像采样方式；手势中的可变内容不写入静态缓存。"
+  },
+  "daily_update_notification": {
+    "revision": "2026-11-09",
+    "schedule": "按本机日期，每天首次完成启动提示后后台并行检查 GitHub 与 Gitee 一次。",
+    "notification": "两站采用同一版本比较规则，选择最高版本，同版本优先 Gitee；一站失败仍使用另一站结果，仅检测到更高版本时提醒。",
+    "download": "用户点击前往发布页后由浏览器下载，不自动下载安装。"
+  },
+  "fullscreen_image_actions": {
+    "scope": "全屏模式的图片工具",
+    "actions": [
+      "锁定或解除锁定",
+      "上移一层",
+      "下移一层",
+      "置顶",
+      "置底",
+      "删除"
+    ],
+    "anchor": "选中图片在视口内的顶部，边缘限制在可见编辑区",
+    "interaction": "拖动和缩放时隐藏，手势结束恢复；取消选择、切换工具、离开全屏及图片滚出视口时隐藏。",
+    "implementation": "复用菜单 QAction 和原有编辑模型、锁定权限、撤销与原生图片删除确认；事件驱动更新，无轮询。"
+  },
+  "live_pen_preview": {
+    "problem": "绘制中的新笔迹发虚，抬笔后恢复清晰",
+    "rendering": "实时画笔采用与完成笔迹相同的 QImage 抗锯齿和页面缓存像素网格，GPU 负责合成，避免两种路径显示差异。",
+    "performance": "仅生成可见损伤区域的透明瓦片，过滤边缘保留两像素，复用增量曲线和未变化的预览；预览像素数不超过页面预算，结束绘制或清空缓存时释放。",
+    "preserved": [
+      "笔迹采样坐标",
+      "笔宽与颜色",
+      "智能插点与平滑开关",
+      "撤销和重做",
+      "NTB 保存和 PDF 导出",
+      "已有橡皮擦底页清晰度修复",
+      "全屏图片操作与合并工具栏"
+    ]
+  },
+  "diagnostics": {
+    "default": "lightweight",
+    "detailed": "opt-in session only",
+    "startup_flag": "--diagnostics",
+    "privacy": "No arguments, values, note contents or user paths",
+    "rotation_mib": 10,
+    "session_limit_mib": 100,
+    "user_entry": "设置 → 帮助与反馈",
+    "developer_entry": "设置 → 开发者模式 → 开发者工具",
+    "developer_mode_default": false,
+    "trace_default_seconds": 300,
+    "user_export": "Field-allowlisted ordinary events; excludes previous developer details; voluntary prose only in feedback.txt",
+    "user_log_level_default": "INFO",
+    "user_log_level_entry": "设置 → 日志等级",
+    "user_log_level_persisted": true,
+    "mode_exit_level": "restore user preference; INFO by default"
+  },
+  "settings_menu_v11": {
+    "removed": [
+      "检查更新",
+      "全屏工具栏位置"
+    ],
+    "updates_entry": "帮助 → 检查更新；每日首次启动的后台检测保持可用",
+    "windows_registration": "仅 Windows 创建注册入口；macOS 通过 DMG 拖入应用程序安装",
+    "unified_import": "文件或文件夹多选，首页与文件菜单均为单一入口",
+    "recovery": "仅移除手动菜单，保留启动自动恢复",
+    "shortcut_hints": "Read native QAction bindings; update after edit, clear, reset and on startup"
+  },
+  "page_thumbnail_v12": {
+    "interval_ms": 100,
+    "update": "Reuse rendered static layers and incremental live stroke; throttle without restarting on every sample",
+    "invalidation": [
+      "draw",
+      "erase commit",
+      "undo",
+      "redo",
+      "sidebar show"
+    ],
+    "warmup_idle_ms": 250,
+    "long_stroke_commit": "Reuse the final incremental path; verify identical geometry after forced endpoint"
+  },
+  "v13": {
+    "focus": "Large notebook responsiveness and data reliability",
+    "live_curve_block_segments": 64,
+    "spatial_grid_native_units": 128,
+    "translucency": "single combined draw, unchanged source points",
+    "sidebar": "viewport row lookup and newest-per-page coalescing",
+    "durability": "flush validated stages, sync POSIX directory metadata; preserve committed state on directory sync warning",
+    "library": "durable move/import/trash intents; reconcile on startup, preserve ambiguous files",
+    "logs": "one product directory and session prefix across all versions; legacy retention under shared budget"
+  },
+  "v14": {
+    "save": "single-pass native archive; bounded 4-worker standard DEFLATE; immutable append validation cache; one CRC pass per member; cover after durable checkpoint",
+    "dense_events_limit": 1000000,
+    "recovery": "session-owned SQLite WAL FULL checkpoint; content-addressed binary float64 blocks; legacy JSON recovery supported",
+    "page_edit_cache": "stable history revisions, bounded 32 pages / 40000 strokes",
+    "dense_open": "validated cubic page index; lazy SVG materialization bounded to 6 pages / 32 MiB; checked vtable layouts reused",
+    "layer_updates": "sparse changed-layer tracking with undo restoration",
+    "official_ink_warning_limit": 37500,
+    "ink_limit_policy": "Advisory only; continue save/edit allowed; not an official hard limit",
+    "save_cache": "Whole-archive SHA256 proof, bounded 512 MiB; standard DEFLATE block reuse, bounded 128 MiB"
+  },
+  "v15": {
+    "sticky_notes": "editable plain text and whole-note styles in a dedicated tool secondary row",
+    "compatibility": "legacy plain notes retain the standard native PNG block plus verified editor metadata",
+    "selection_controls": "lock/unlock and four arrow-direction buttons above selected note; four-corner resize",
+    "arrows": "multiple native Notability CreateConnector arrows, including repeated directions; one exact attachment point per side; editable line style and endpoints in official desktop; body-only PNG prevents duplicate painted arrows"
+  },
+  "v19": {
+    "platform": "Windows x64",
+    "connectors": "Connectors are independent page-level entities recomputed from the live note body every frame: official 24 px stubs, side-aware orthogonal branches, 20/16 px snapping with edge sliding, two-bend curve handles and complete arrow caps outside the note bitmap",
+    "persistence": "Note PNGs are body-only; legacy composite PNGs migrate on open; native CreateConnector events plus the private manifest keep target id, side, normalized position and bends; old connector ids are hidden and rebuilt on save"
+  },
+  "v18": {
+    "platform": "Windows x64",
+    "editor": "Synchronized rendered editing and Markdown source; live Markdown shortcuts; paragraph and format menus",
+    "persistence": "Native editable text plus validated Markdown layout metadata"
   }
 }

@@ -2,7 +2,7 @@
 from collections import OrderedDict
 import math
 from PyQt6.QtCore import QRectF,QSize,Qt
-from PyQt6.QtGui import QImage,QPainter
+from PyQt6.QtGui import QImage,QPainter,QPainterPath
 from rendering.ne_livestroke import LiveStroke
 from rendering.ne_mixed_layers import scene,paint_native_scene,paint_content,NEW_INK_LAYER
 from images.ne_imagedrag import ImageDragLayers
@@ -64,11 +64,7 @@ class ContentCache:
             if records and c.show_ink:
                 pair[0]=pair[0].copy();painter=QPainter(pair[0])
                 try:
-                    entries=[(NEW_INK_LAYER,i,'stroke',Stroke(tuple(op['points']),op['color'],op['width'],
-                             op.get('opacity',1.),tool=op.get('tool','pen'),
-                             geometry_is_smoothed=bool(op.get('capture_smoothing')),outline=op.get('outline'),
-                             geometry_is_linear=bool(op.get('geometry_is_linear')),
-                             tape_pattern=op.get('tape_pattern',3),smart_interpolation=bool(op.get('smart_interpolation'))))
+                    entries=[(NEW_INK_LAYER,i,'stroke',self.completed_stroke(op,c.ink_smoothing))
                              for i,op in enumerate(records)]
                     paint_native_scene(c,painter,key[0],QRectF(pair[0].rect()),entries=entries,reveal_tape=c.tape_revealed)
                 finally:painter.end()
@@ -76,10 +72,24 @@ class ContentCache:
             return pair
         return None
 
+    def completed_stroke(self,op,smooth):
+        stroke=Stroke(tuple(op['points']),op['color'],op['width'],op.get('opacity',1.),
+                      tool=op.get('tool','pen'),geometry_is_smoothed=bool(op.get('capture_smoothing')),
+                      outline=op.get('outline'),geometry_is_linear=bool(op.get('geometry_is_linear')),
+                      tape_pattern=op.get('tape_pattern',3),smart_interpolation=bool(op.get('smart_interpolation')))
+        if (smooth and self.live.operation is op and op.get('capture_smoothing')
+                and not op.get('outline') and not op.get('geometry_is_linear')):
+            # The final forced endpoint may change the tail. Extend the same
+            # incremental path before freezing it, rather than rebuilding all
+            # curves on the GUI thread when a very long stroke is released.
+            stroke.__dict__['render_path']=QPainterPath(self.live.path(op,smooth))
+        return stroke
+
     def clear(self):
         self.epoch+=1
         self.entries.clear();self.bytes=0
         self.image_drag.clear()
+        self.live.clear_raster()
 
     def invalidate_pages(self,pages):
         self.epoch+=1
@@ -89,6 +99,7 @@ class ContentCache:
 
     def paint(self,c,painter,page,target,dpr=1.):
         core=c.edits.core if hasattr(c.edits,'core') else c.edits
+        if core.pending is None:self.live.clear_raster()
         source=c.edits.page_key(page) if hasattr(c.edits,'page_key') else page
         op=c.edits.pending
         active=op and op['page']==page
@@ -97,21 +108,24 @@ class ContentCache:
             while self.entries and self.bytes+self.image_drag.bytes>self.BUDGET:
                 _,old=self.entries.popitem(last=False);self.bytes-=sum(i.sizeInBytes() for i in old)
             return
-        # Erasure and object moves have mutable stable contents. They retain
-        # the shared vector path rather than displaying an obsolete bitmap.
-        if (active and op['kind']!='draw') or source in core.erasing_pages or c.selectionMovingOnPage(page):
+        # Erasing must use the same raster dimensions and image sampling as
+        # the resting page. Painting directly to the viewport changes the
+        # downsampling of slide images at large zoom/high DPI. Render mutable
+        # content into a transient pair; never cache an unfinished erasure.
+        erasing=bool((active and op['kind']=='erase') or source in core.erasing_pages)
+        if not erasing and ((active and op['kind']!='draw') or c.selectionMovingOnPage(page)):
             paint_content(c,painter,page,target,include_ink=c.show_ink,reveal_tape=c.tape_revealed);return
         # Pens and highlighters share the same top insertion boundary. A
         # behind-content highlighter cache would cover its live path with images.
         boundary=(NEW_INK_LAYER+1,0)
         key=self.key_for(c,page,target,dpr)
         size=QSize(key[1],key[2])
-        pair=self.entries.get(key)
+        pair=None if erasing else self.entries.get(key)
         if pair is None:
             self.misses+=1
-            pair=self._append_draws(c,key,core)
+            if not erasing:pair=self._append_draws(c,key,core)
         if pair is None:
-            entries=scene(c,page,include_ink=c.show_ink,static=True)
+            entries=scene(c,page,include_ink=c.show_ink,static=not erasing)
             back=[e for e in entries if (e[0],e[1])<=boundary]
             front=[e for e in entries if (e[0],e[1])>boundary]
             target_image=QRectF(0,0,size.width(),size.height())
@@ -131,19 +145,22 @@ class ContentCache:
         if (c.seamless_pages and c.edit_tool in ('draw','highlight','tape','erase') and not core.pending
                 and getattr(c,'_continuous_draw',None) is None and getattr(c,'page_warmup',None) is None):
             c.edits.state(page)
-        if key not in self.entries:
-            self.store(key,pair)
-        else:self.hits+=1
-        if key in self.entries:self.entries.move_to_end(key)
+        if not erasing:
+            if key not in self.entries:self.store(key,pair)
+            else:self.hits+=1
+            if key in self.entries:self.entries.move_to_end(key)
         painter.drawImage(target,pair[0])
-        if active and c.show_ink:
+        if active and op['kind']=='draw' and c.show_ink:
             nw,nh=c.editPageSize(page)
             painter.save()
             try:
                 painter.setClipRect(target,Qt.ClipOperation.IntersectClip)
-                painter.translate(target.x(),target.y());painter.scale(target.width()/nw,target.height()/nh)
                 # PageEdits.pending is a display-page wrapper created on each
                 # access; the core operation retains identity across samples.
-                self.live.paint(painter,core.pending,c.ink_smoothing)
+                if op.get('tool','pen')=='pen':
+                    self.live.paint_sampled(painter,core.pending,c.ink_smoothing,target,size,(nw,nh))
+                else:
+                    painter.translate(target.x(),target.y());painter.scale(target.width()/nw,target.height()/nh)
+                    self.live.paint(painter,core.pending,c.ink_smoothing)
             finally:painter.restore()
         painter.drawImage(target,pair[1])

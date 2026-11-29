@@ -109,6 +109,8 @@ class _Graph:
             if relative < 4 or relative + width > osize:
                 raise BundleCompactError(f'{name} 字段超出表边界')
             fields[slot] = offset + relative
+        if name == 'CreateConnector':
+            self._check_connector(fields)
         for slot, field in fields.items():
             field_kind = schema[slot]
             if field_kind[0] == 'scalar':
@@ -123,7 +125,39 @@ class _Graph:
                 shape={1:'Line',2:'Polygon',3:'NormalShape'}.get(payload)
                 if shape is None:raise BundleCompactError('未知形状类型，不能安全清理')
                 field_kind=('table',shape)
-            self.visit(self.pointer(field), field_kind)
+            if self.uint(field) == 0:
+                # Explicit null optional reference: legal in official bundles
+                # (for example a CreateConnector without bends).
+                continue
+            if field_kind[0] == 'struct':
+                size = field_kind[1]
+                if size == 'finish':
+                    marker = fields.get(2)
+                    if marker is None:
+                        raise BundleCompactError('连接线终点缺少连接类型')
+                    size = 20 if self.data[marker] == 2 else 16
+                self.span(self.pointer(field), size)
+                continue
+            try:
+                self.visit(self.pointer(field), field_kind)
+            except BundleCompactError as exc:
+                raise BundleCompactError(f'{name}.{slot}: {exc}') from exc
+
+    def _check_connector(self, fields):
+        """Validate the official CreateConnector payload before compaction."""
+        for slot in (1, 2, 3, 4):
+            if slot not in fields:
+                raise BundleCompactError('连接线事件缺少必要字段')
+        mode = self.data[fields[2]]
+        if mode not in (2, 3):
+            raise BundleCompactError('连接线终点类型未知')
+        start = fields[1] + self.uint(fields[1])
+        if self.uint(start) != 0 or start + 16 > len(self.data):
+            raise BundleCompactError('连接线起点引用无效')
+        finish = fields[3] + self.uint(fields[3])
+        size = 20 if mode == 2 else 16
+        if self.uint(finish) != 0 or finish + size > len(self.data):
+            raise BundleCompactError('连接线终点引用无效')
 
     def read(self):
         self.span(0, 4)

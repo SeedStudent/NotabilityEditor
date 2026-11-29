@@ -81,6 +81,7 @@ class SelectionMixin(SelectionResizeMixin):
         self.selectionChanged.emit(len(self.selected_indices));self.update()
 
     def clearSelection(self):
+        self.selected_connector=None
         self._selection_preview_timer.stop();self._selection_highlight_cache=None
         self.selection_drag=None;self.selection_page=None;self.selected_indices=set()
         self.selection_region=None

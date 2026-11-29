@@ -1,0 +1,54 @@
+name: Build macOS Apple Silicon
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'codex/macos-arm64-v18'
+
+permissions:
+  contents: write
+
+jobs:
+  macos-arm64:
+    if: github.repository == 'SeedStudent/NotabilityEditor-PrivateBuilds' && github.event.repository.private == true
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          architecture: arm64
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-macos-arm64.txt
+      - name: Verify native ARM environment
+        run: |
+          uname -m
+          python -c "import platform,sys; assert sys.platform == 'darwin' and platform.machine() == 'arm64'"
+      - name: Install native wheels
+        run: |
+          python -m pip install --only-binary=:all: -r requirements-macos-arm64.txt
+      - name: Build app and create DMG
+        run: python tools/build_macos.py
+      - name: Publish temporary private draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="private-macos-v18-${GITHUB_RUN_ID}"
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --draft \
+            --title "NotabilityEditor 0.8.0-Beta private macOS build ${GITHUB_RUN_ID}" \
+            --notes "Temporary private build for local artifact verification."
+          gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber \
+            dist-macos/*.dmg \
+            dist-macos/*-SHA256SUMS.txt
+      - name: Preserve build diagnostics on failure
+        if: failure()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: macOS-arm64-failure-diagnostics
+          path: dist-macos/.build/pyinstaller/**/warn-*.txt
+          if-no-files-found: ignore

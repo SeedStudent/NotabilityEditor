@@ -636,12 +636,31 @@ class EditModel:
     def edited_pages(self):
         return set(self.document_index.pages) | set(self.erasing_pages)
 
+    def save_page_changes(self, page):
+        index = self.document_index
+        revision = index.revision({page})
+        cache = getattr(self, '_save_page_cache', None)
+        if cache is None: cache = self._save_page_cache = OrderedDict()
+        previous = cache.get(page)
+        if previous is not None and previous[0] == revision:
+            cache.move_to_end(page)
+            return previous[1]
+        strokes, changed = self.state(page)
+        value = (frozenset(changed), tuple(s for s in strokes
+                 if s.source_id is None or s.source_id in changed))
+        # Limit retained references as well as page count. Correctness never
+        # depends on a cache entry surviving eviction.
+        if len(value[1]) <= 20000:
+            cache[page] = (revision, value)
+            while len(cache) > 32 or sum(len(v[1][1]) for v in cache.values()) > 40000:
+                cache.popitem(last=False)
+        return value
+
     def native_changes(self):
         hidden=set();added=[]
         for page in sorted(self.edited_pages()):
-            strokes,changed=self.state(page);hidden.update(changed)
-            for stroke in strokes:
-                if stroke.source_id is None or stroke.source_id in changed:added.append((page,stroke))
+            changed,strokes=self.save_page_changes(page);hidden.update(changed)
+            added.extend((page,stroke) for stroke in strokes)
         return hidden,added
 
 

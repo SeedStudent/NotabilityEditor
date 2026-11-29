@@ -22,7 +22,7 @@ class NativePaperError(NativeWriteError):
     pass
 
 PAGE_OBJECT_TYPES = frozenset((15, 18, 22))
-SAFE_EVENT_TYPES = frozenset((1, 3, 7, 8, 12, 13, 14, 15, 17, 18, 22, 23, 24, 25))
+SAFE_EVENT_TYPES = frozenset((1, 3, 7, 8, 12, 13, 14, 15, 17, 18, 22, 23, 24, 25, 32))
 # Type 18's command vector is in slot 5, rather than type 15's slot 9.
 POINTER_FIELDS = {15: (9,10,11,13), 18: (5,), 22: (10,12,13,15)}
 PAGE_FIELDS = {15: 0, 18: 0, 22: 2}
@@ -139,6 +139,47 @@ def _mapped_sources(plan,count):
     return sources
 
 
+def _connector_keep(data,buf,event,kept,destinations):
+    """Keep or drop one native connector after pages are removed.
+
+    Returns (keep, patch) where patch optionally retargets the free endpoint's
+    page index. A connector whose sticky note or free endpoint lived on a
+    removed page must disappear with that page instead of dangling.
+    """
+    payload=ntb.payload_table(buf,event)
+    if (not payload or payload.slots<14 or not payload.field(1)
+            or not payload.field(2) or not payload.field(3)):
+        raise NativePaperError('连接线事件结构不完整，已停止保存')
+    start_field=payload.field(1);finish_field=payload.field(3)
+    if not buf.valid(start_field,4) or not buf.valid(finish_field,4):
+        raise NativePaperError('连接线端点引用无效，已停止保存')
+    start=start_field+buf.u32(start_field)
+    finish=finish_field+buf.u32(finish_field)
+    if not buf.valid(start,16) or buf.u32(start)!=0:
+        raise NativePaperError('连接线起点引用无效，已停止保存')
+    if buf.u32(start+4) not in kept:
+        return False,None
+    mode=data[payload.field(2)]
+    if mode==3:
+        if not buf.valid(finish,16) or buf.u32(finish)!=0:
+            raise NativePaperError('连接线终点引用无效，已停止保存')
+        if buf.u32(finish+4) not in kept:
+            return False,None
+        return True,None
+    if mode==2:
+        if not buf.valid(finish,20) or buf.u32(finish)!=0:
+            raise NativePaperError('连接线自由端点引用无效，已停止保存')
+        page=buf.u32(finish+8)
+        # Older builds could leave a free endpoint pointing at a page that has
+        # since been removed. Such a connector is already invisible, so drop it
+        # instead of blocking every later page edit.
+        targets=destinations.get(page)
+        if not targets:
+            return False,None
+        return True,(finish+8,targets[0])
+    raise NativePaperError('连接线终点类型未知，已停止保存')
+
+
 def _copy_payload(builder,old_buf,old_payload,kind,old_index,new_index,shift_at):
     """Clone one table while leaving vector/asset objects in the preserved tail.
 
@@ -197,6 +238,14 @@ def remap_grouped_paper_bundle(data,plan,*,hidden=(),added=(),new_title=None):
     root_version=b.u16(root.field(7)) if root.field(7) else None
     original_state=ntb.native_image_event_state(events,b)
     original_by_id={b.u32(e.field(0)+4):e for _,e in events}
+    kept_object_ids=set()
+    for off,event in events:
+        kind=data[event.field(4)]
+        if kind in PAGE_OBJECT_TYPES:
+            payload=ntb.payload_table(b,event)
+            at=payload.field(PAGE_FIELDS[kind]) if payload else 0
+            if at and b.valid(at,12) and destinations.get(b.u32(at+8)):
+                kept_object_ids.add(b.u32(event.field(0)+4))
     from formats.ne_native_text import text_records
     known_text={x['event_id'] for x in text_records(events,b)}
     text_slots={8:2,12:2,13:7}
@@ -267,6 +316,10 @@ def remap_grouped_paper_bundle(data,plan,*,hidden=(),added=(),new_title=None):
                             raise NativePaperError('未知页面锚点引用了已删除页面，已停止保存')
                         else:
                             patches.append((anchor+8,target[0]))
+            if kind==32:
+                keep,patch=_connector_keep(data,b,e,kept_object_ids,destinations)
+                if not keep:continue
+                if patch:patches.append(patch)
             existing.append(off)
     starter=next(e for _,e in events if data[e.field(4)]==3 and ntb.field_u32(b,ntb.payload_table(b,e),2))
     count_pos=ntb.payload_table(b,starter).field(2)
@@ -283,7 +336,7 @@ def remap_grouped_paper_bundle(data,plan,*,hidden=(),added=(),new_title=None):
                  and not (source_kind=='blank' and source_template.get('approximate')
                           and ntb._compact_supported_paper_type(check_events,check_buf) is None
                           and not ntb._known_a4_blank_layout(check_events,check_buf)
-                          and {check_buf.data[e.field(4)] for _,e in check_events if e.field(4)}<={1,3,15,18,22,23,24,25}))
+                          and {check_buf.data[e.field(4)] for _,e in check_events if e.field(4)}<={1,3,15,18,22,23,24,25,32}))
     # The native page-range terminator is an observed official schema-20
     # convention. It makes a newly inserted blank second sheet distinct
     # from the original "2 allocated / 1 visible" A4 dot/blank/ruled samples.
@@ -431,7 +484,11 @@ def save_native_paper(source,target,plan,hidden,added,thumbnail=None,*,base_bund
                          if rebuild_root.field(7) else None)
         # The garbage compactor only models the modern nested schema. Schema
         # 18 keeps opaque archived objects; preserve those bytes verbatim.
-        if rebuild_version is not None and rebuild_version>=19:
+        connector_events_are_embedded = any(
+            event.field(4) and rebuilt[event.field(4)]==32
+            for _,event in read_structure(rebuilt)[2])
+        if (rebuild_version is not None and rebuild_version>=19
+                and not connector_events_are_embedded):
             from core.ne_bundle_compact import compact_bundle
             rebuilt=compact_bundle(rebuilt)
         from formats.ne_nativepaper_gc import (orphan_images_after_page_edit,

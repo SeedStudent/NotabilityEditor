@@ -1,6 +1,7 @@
 """Direct association with effective-default verification and explicit fallback."""
 import sys
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, QUrl
+from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtWidgets import QDialog,QVBoxLayout,QLabel,QPushButton,QDialogButtonBox
 from platform_integration.ne_windows import open_default_settings,apply_default_associations,default_status
 from platform_integration.ne_install import (install_application as register_application,install_directory,
@@ -11,6 +12,9 @@ from infrastructure.ne_diagnostics import exception as diagnostic_exception,debu
 class DefaultAppsDialog(QDialog):
     def __init__(self,parent=None):
         super().__init__(parent)
+        if sys.platform == 'darwin':
+            self._build_macos()
+            return
         try:self._registered=installed_matches_current()
         except OSError:self._registered=False
         self.setObjectName('defaultsDialog')
@@ -50,6 +54,27 @@ class DefaultAppsDialog(QDialog):
             self.check_button.setEnabled(False)
             self.status.setText('该功能仅在 Windows 打包 EXE 中提供。')
         else:self.check()
+
+    def _build_macos(self):
+        self.setObjectName('defaultsDialog')
+        self.setWindowTitle('设置默认打开程序')
+        self.setMinimumWidth(510)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(26, 24, 26, 22)
+        layout.setSpacing(16)
+        add_dialog_header(layout, '设置默认打开程序', '在 Finder 中为 NTB 或 NOTE 选择 NotabilityEditor。')
+        description = QLabel('1. 先将 NotabilityEditor 拖入“应用程序”。\n'
+                             '2. 在 Finder 中选中一个 .ntb 或 .note 笔记，按 ⌘I 显示简介。\n'
+                             '3. 在“打开方式”中选择 NotabilityEditor，点击“全部更改”。\n\n'
+                             '两种格式分别设置一次。双击笔记会在应用中打开。')
+        description.setWordWrap(True)
+        layout.addWidget(description)
+        applications = QPushButton('打开应用程序文件夹')
+        applications.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile('/Applications')))
+        layout.addWidget(applications)
+        close = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        close.rejected.connect(self.reject)
+        layout.addWidget(close)
 
     def check(self):
         try:

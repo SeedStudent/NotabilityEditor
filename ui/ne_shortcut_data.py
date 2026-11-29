@@ -5,8 +5,10 @@ and regression-tested on non-Windows build hosts.
 """
 
 # Identifier -> (category, display name, portable Qt shortcut, context)
+import sys
+
 SPECS = {
-    'fullscreen': ('视图', '全屏编辑', 'F11', 'global'),
+    'fullscreen': ('视图', '全屏编辑', 'Ctrl+Meta+F' if sys.platform == 'darwin' else 'F11', 'global'),
     'open': ('文件', '打开文件', 'Ctrl+O', 'global'),
     'pdf_note': ('文件', '导入 PDF', 'Ctrl+Shift+N', 'global'),
     'save': ('文件', '保存', 'Ctrl+S', 'global'),
@@ -17,10 +19,12 @@ SPECS = {
     'redo': ('编辑', '回退', 'Ctrl+Y;Ctrl+Shift+Z', 'global'),
     'draw': ('工具', '画笔', 'B', 'global'),
     'highlight': ('工具', '荧光笔', 'H', 'global'),
+    'tape': ('工具', '遮字胶带', 'T', 'global'),
     'shape': ('工具', '图形绘制', 'G', 'global'),
     'erase': ('工具', '橡皮擦', 'E', 'global'),
     'select': ('工具', '选择笔迹', 'S', 'global'),
     'image': ('工具', '图片管理', 'I', 'global'),
+    'sticky': ('工具', '便签', '', 'global'),
     'read': ('工具', '阅读模式', 'V', 'global'),
     'previous': ('视图', '上一页', 'Alt+Left', 'global'),
     'next': ('视图', '下一页', 'Alt+Right', 'global'),
@@ -40,6 +44,11 @@ SPECS = {
     'page_invert': ('页面', '批量反选（批量模式）', 'Ctrl+I', 'page_batch'),
     'page_delete_batch': ('页面', '批量删除所选（批量模式）', 'Delete', 'page_batch'),
 }
+
+if sys.platform == 'darwin':
+    for key in ('ink_delete', 'page_delete', 'page_delete_batch'):
+        category, label, _, context = SPECS[key]
+        SPECS[key] = (category, label, 'Backspace;Delete', context)
 
 
 def default_bindings():

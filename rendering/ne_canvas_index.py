@@ -17,9 +17,10 @@ class CanvasIndex:
     path_bounds: dict
     render_bounds: dict
     page_count: int | None
+    spill: object = None
 
 
-def prepare_canvas_index(svg,height,cancelled=lambda:False):
+def prepare_canvas_index(svg,height,cancelled=lambda:False,*,lazy=None):
     root=etree.fromstring(svg)
     ink=defaultdict(list);images=defaultdict(list);texts=defaultdict(list)
     for el in root.iter():
@@ -30,5 +31,8 @@ def prepare_canvas_index(svg,height,cancelled=lambda:False):
             record=json.loads(el.get('data-native-text'));texts[record['page']].append(record)
     layers,bounds,render_bounds=collect_layers(ink,texts,root.get('data-local-ink')=='1',
                                               native_sheet_height(root,height),cancelled)
+    if lazy:
+        if ink:raise ValueError('延迟笔迹与普通笔迹不能混用')
+        ink=lazy['ink'];layers.extend(lazy['layers'])
     layout=json.loads(root.get('data-pages','[]'))
-    return CanvasIndex(svg,ink,images,texts,layers,bounds,render_bounds,len(layout) if layout else None)
+    return CanvasIndex(svg,ink,images,texts,layers,bounds,render_bounds,len(layout) if layout else None,lazy['spill'] if lazy else None)

@@ -19,8 +19,8 @@ def pattern_icon(pattern, color):
 
 
 def build_controls(owner, panel):
-    from ui.ne_toolbar import restore_color, restore_number, Swatch
-    row = panel.pages['tape'][1]; row.addWidget(QLabel('学习'))
+    from ui.ne_toolbar import restore_color, restore_number, Swatch, icon_label
+    row = panel.pages['tape'][1]; row.addWidget(icon_label('palette','胶带颜色'))
     owner.current_tape_color = restore_color(owner.color_settings.value('tape/color',PASTELS[0]),PASTELS[0])
     owner.current_tape_pattern = int(restore_number(owner.color_settings.value('tape/pattern',0),0,0,8))
     swatches = []; pattern_actions = []
@@ -52,7 +52,7 @@ def build_controls(owner, panel):
         if color.isValid(): choose(color.name())
     menu.addAction('自定义颜色…',custom)
     more.setMenu(menu); more.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup); row.addWidget(more)
-    row.addWidget(QLabel('  粗细'))
+    panel.separator(row); row.addWidget(icon_label('width','粗细'))
     sizes = []
     for width,radius in ((14.,3),(28.7,7),(43.,11)):
         pix = QPixmap(28,28); pix.fill(Qt.GlobalColor.transparent)
@@ -70,7 +70,7 @@ def build_controls(owner, panel):
         owner.remember_tool_setting('tape/width',value); owner.update_edit_settings()
     owner.tape_size.valueChanged.connect(size_changed)
     for width,button in sizes: button.setChecked(abs(width-owner.tape_size.value())<.05)
-    row.addWidget(QLabel('  样式'))
+    panel.separator(row); row.addWidget(icon_label('pattern','样式'))
     pattern_button = QToolButton(); pattern_button.setIconSize(QSize(72,24)); pattern_button.setAccessibleName('胶带样式')
     pattern_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
     patterns = QMenu(pattern_button); panel.tape_pattern_menu = patterns

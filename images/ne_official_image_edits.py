@@ -17,6 +17,7 @@ class OfficialImageEdits:
         self.items={}
         self.original={}
         self.original_z={}
+        self._layer_candidates=set()
         self._saved_digest=None
         for page,records in images.items():
             for raw in records:
@@ -76,8 +77,8 @@ class OfficialImageEdits:
                 for info in self.layer_items.values():
                     if info['page']!=page or info['deleted'] or info is selected:continue
                     z=int(info['raw'].get('data-z-index',0))
-                    if z>=desired:info['raw']['data-z-index']=str(z+1)
-            selected['raw']['data-z-index']=str(desired)
+                    if z>=desired:self._set_layer(info,z+1)
+            self._set_layer(selected,desired)
             return True
         targets={'up':min(len(ordered)-1,old+1),'down':max(0,old-1),'front':len(ordered)-1,'back':0}
         if direction not in targets:raise ValueError('未知图片层级操作')
@@ -89,7 +90,7 @@ class OfficialImageEdits:
         # Prefer changing only the selected image. Renumber neighbours solely
         # when equal/adjacent uint64 values leave no free integer between them.
         if upper-lower>1:
-            desired[new]['raw']['data-z-index']=str(lower+1)
+            self._set_layer(desired[new],lower+1)
             return True
         # Preserve existing distinct layer values; resolve ties with the nearest
         # increasing integers so the requested order does not depend on IDs.
@@ -99,8 +100,20 @@ class OfficialImageEdits:
             values.append(max(z,values[-1]+1) if values else z)
         if values[-1]>=2**64:raise ValueError('图片层级编号已达上限')
         ordered.insert(new,ordered.pop(old))
-        for info,z in zip(ordered,values):info['raw']['data-z-index']=str(z)
+        for info,z in zip(ordered,values):self._set_layer(info,z)
         return True
+
+    def _set_layer(self,info,value):
+        info['raw']['data-z-index']=str(value)
+        ident=int(info['id'][len(PREFIX):])
+        if value==self.original_z[ident]:self._layer_candidates.discard(ident)
+        else:self._layer_candidates.add(ident)
+
+    def refresh_layer_candidates(self):
+        """Reindex after restoring external image undo/recovery state."""
+        self._layer_candidates={ident for ident,info in
+            getattr(self,'layer_items',self.items).items()
+            if int(info['raw'].get('data-z-index',0))!=self.original_z[ident]}
 
     def visual_target(self,page,identifier,direction):
         """Return the nearest overlapping object above or below the image."""
@@ -133,8 +146,9 @@ class OfficialImageEdits:
 
     @property
     def layer_changes(self):
-        return {ident:dict(original=self.original_z[ident],current=int(info['raw'].get('data-z-index',0)))
-                for ident,info in getattr(self,'layer_items',self.items).items() if int(info['raw'].get('data-z-index',0))!=self.original_z[ident]}
+        items=getattr(self,'layer_items',self.items)
+        return {ident:dict(original=self.original_z[ident],current=int(items[ident]['raw'].get('data-z-index',0)))
+                for ident in self._layer_candidates}
 
     def item(self,page,identifier):
         if not isinstance(identifier,str) or not identifier.startswith(PREFIX):return None

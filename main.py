@@ -1,15 +1,28 @@
-"""NotabilityEditor 0.7.10-Beta - local note viewer and ink editor."""
-# Release channel: relese. Same-base relese outranks every internal vN.
+"""NotabilityEditor 0.8.0-Beta - local note viewer and ink editor."""
+from infrastructure.ne_runtime_check import check_runtime
+check_runtime()
+from infrastructure.ne_diagnostics import operation as diagnostic_operation
+# Release channel: relese. This file is the v19 definition release.
 # Compatibility revision: 2026-10-29 (native paper ranges and shapes).
 # Seamless pages: 2026-10-29, cross-page drawing and erasure.
+import sys
+if __name__ == '__main__':
+    from infrastructure import ne_diagnostics as _early_diagnostics
+    _early_diagnostics.install(qt=False)
+    if '--diagnostics' in sys.argv:
+        sys.argv.remove('--diagnostics')
+        _early_diagnostics.set_developer(True)
+        _early_diagnostics.start_detailed()
 from infrastructure import ne_ai_runtime  # Initialize CPU runtime before Qt DLLs.
 import sys
 import threading
 import os
 import tempfile
 from pathlib import Path
+
 from lxml import etree
 from PyQt6 import sip
+from infrastructure.ne_diagnostic_thread import DiagnosticQThread
 from PyQt6.QtCore import Qt, QEvent, QThread, pyqtSignal, QTimer, QSettings
 from PyQt6.QtGui import QAction, QKeySequence, QActionGroup, QIcon, QPixmap, QColor, QImageReader, QImage
 from PyQt6.QtPdf import QPdfDocument
@@ -47,7 +60,7 @@ from platform_integration.ne_userdata import migrate_user_data
 from editing.ne_save_session import SaveSession, SnapshotWorker, capture as capture_save, file_stamp
 
 
-class LoadWorker(QThread):
+class LoadWorker(DiagnosticQThread):
     progress = pyqtSignal(int,str)
     ready = pyqtSignal(object)
     page_access_ready = pyqtSignal(object)
@@ -66,7 +79,7 @@ class LoadWorker(QThread):
             if not self.stop.is_set() and result.archive_path:
                 self.progress.emit(98,'正在准备页面显示索引…')
                 from rendering.ne_canvas_index import prepare_canvas_index
-                try:result.render_index=prepare_canvas_index(result.svg,result.height,self.stop.is_set)
+                try:result.render_index=prepare_canvas_index(result.svg,result.height,self.stop.is_set,lazy=result.lazy_ink)
                 except BaseException:
                     result.cleanup()
                     raise
@@ -81,7 +94,7 @@ class LoadWorker(QThread):
                 if result.page_access_pending and not self.stop.is_set():
                     # Small native notes have no costly first raster to protect.
                     # Do not hold all editor actions behind a reading-only gate.
-                    small_native=(not result.pdf_path and len(result.svg)<=128*1024
+                    small_native=(not result.lazy_ink and not result.pdf_path and len(result.svg)<=128*1024
                                   and sum(map(len,index.ink.values()))<=64)
                     if not small_native:
                         # Large notes yield CPU/GIL to the first visible raster.
@@ -104,7 +117,7 @@ class LoadWorker(QThread):
             self.failed.emit(str(exc))
 
 
-class PdfImportWorker(QThread):
+class PdfImportWorker(DiagnosticQThread):
     progress = pyqtSignal(int)
     ready = pyqtSignal(str)
     failed = pyqtSignal(str)
@@ -126,12 +139,13 @@ class PdfImportWorker(QThread):
             self.failed.emit(str(exc))
 
 
-class SaveWorker(QThread):
+class SaveWorker(DiagnosticQThread):
     progress = pyqtSignal(int)
     ready = pyqtSignal(str,object)
     failed = pyqtSignal(str)
     baseline_ready = pyqtSignal(str)
-    def __init__(self,source,target,hidden,added,thumbnail,base_bundle,expected_bundle,parent=None,page_plan=None,image_payload=None,native_image_changes=None,native_image_lock_changes=None,native_image_deletions=None,native_image_layer_changes=None,session=None,snapshot=None,expected_stamp=None):
+    durable = pyqtSignal(int)
+    def __init__(self,source,target,hidden,added,thumbnail,base_bundle,expected_bundle,parent=None,page_plan=None,image_payload=None,native_image_changes=None,native_image_lock_changes=None,native_image_deletions=None,native_image_layer_changes=None,session=None,snapshot=None,expected_stamp=None,thumbnail_job=None):
         super().__init__(parent)
         self.source,self.target,self.hidden,self.added,self.thumbnail=source,target,hidden,added,thumbnail
         self.base_bundle,self.expected_bundle=base_bundle,expected_bundle
@@ -143,22 +157,24 @@ class SaveWorker(QThread):
         self.native_image_deletions=native_image_deletions or set()
         self.native_image_layer_changes=native_image_layer_changes or {}
         self.session,self.snapshot=session,snapshot
+        self.thumbnail_job=thumbnail_job
         self.disk_source=source
         self.expected_stamp=expected_stamp
         self.target_stamp=file_stamp(target)
         self.committed_stamp=None
     def check_source(self):
         from zipfile import ZipFile
+        from core.ne_archive_proof import read_bundle
         if self.expected_stamp is not None and file_stamp(self.disk_source)!=self.expected_stamp:
             raise ValueError('文件已被外部修改，已停止替换；当前编辑仍保留。')
         if self.expected_bundle is not None:
             with ZipFile(self.disk_source) as current:
-                if current.read('noteBundle')!=self.expected_bundle:
+                if read_bundle(current,self.expected_bundle)!=self.expected_bundle:
                     raise ValueError('保存期间文件被其他程序修改，已停止替换；当前编辑仍保留。')
     def _write(self,target):
         if self.session:
             from core.ne_save_work import session_validation
-            with session_validation(self.session.validation_cache):
+            with session_validation(self.session.validation_cache,self.session.archive_proofs,self.session.deflate_cache):
                 return self._write_indexed(target)
         return self._write_indexed(target)
 
@@ -173,6 +189,21 @@ class SaveWorker(QThread):
                              native_image_changes=self.native_image_changes,
                              native_image_lock_changes=self.native_image_lock_changes,
                              native_image_deletions=self.native_image_deletions,native_image_layer_changes=self.native_image_layer_changes)
+        if self.page_plan is None:
+            def guard():
+                self.check_source()
+                expected_target = self.target_stamp if Path(target) == Path(self.target) else None
+                if file_stamp(target) != expected_target:
+                    raise ValueError('目标文件在保存期间发生变化，已停止替换；当前编辑仍保留。')
+            return write_ntb(source,target,self.hidden,self.added,self.progress.emit,
+                self.stop.is_set,self.thumbnail,base_bundle=self.base_bundle,
+                expected_bundle=expected,effective_target=target,
+                effective_source=self.session.source if self.session else None,
+                native_image_changes=self.native_image_changes,
+                native_image_lock_changes=self.native_image_lock_changes,
+                native_image_deletions=self.native_image_deletions,
+                native_image_layer_changes=self.native_image_layer_changes,
+                image_payload=self.image_payload,before_commit=guard)
         # Two-phase atomic save. Rebuild native NTB in a private scratch file,
         # then pack viewer images before committing ONCE to the requested path.
         fd,stage=tempfile.mkstemp(prefix='.ne-native-',suffix='.ntb',dir=Path(target).parent)
@@ -198,10 +229,11 @@ class SaveWorker(QThread):
                     raise ValueError('目标文件在保存期间发生变化，已停止替换；当前编辑仍保留。')
             from zipfile import ZipFile
             from images.ne_inserted_images import PREFIX,_validate_page
+            from images.ne_sticky import MANIFEST as STICKY_MANIFEST
             for page in pages:_validate_page(page)
             with ZipFile(stage) as staged:
                 needs_images=bool(assets or any(page['images'] for page in pages)
-                                  or any(name.startswith(PREFIX) for name in staged.namelist()))
+                                  or any(name.startswith(PREFIX) or name==STICKY_MANIFEST for name in staged.namelist()))
             if not needs_images:
                 if self.stop.is_set():raise LoadCancelled()
                 check_source()
@@ -215,16 +247,25 @@ class SaveWorker(QThread):
             except FileNotFoundError:pass
     def run(self):
         try:
+            if self.session and self.snapshot:
+                self.baseline_ready.emit(self.session.ensure_baseline(self.stop.is_set))
+                self.session.persist(self.snapshot,self.target,self.stop.is_set)
+                self.durable.emit(self.snapshot.revision)
             if self.snapshot is not None:
                 from document_core import thaw
                 values=thaw(self.snapshot.data)
                 for name,value in values.items():setattr(self,name,value)
-            if self.session and self.snapshot:
-                self.baseline_ready.emit(self.session.ensure_baseline(self.stop.is_set))
-                self.session.persist(self.snapshot,self.target,self.stop.is_set)
+            if self.thumbnail_job is not None:
+                from rendering.ne_view_tiles import render_save_thumbnail
+                self.thumbnail=render_save_thumbnail(self.thumbnail_job)
+                self.thumbnail_job=None
             bundle=self._write(self.target)
             self.committed_stamp=file_stamp(self.target)
-            self.acknowledge_snapshot()
+            try:
+                self.acknowledge_snapshot()
+            except OSError:
+                from infrastructure.ne_diagnostics import emit
+                emit("save_recovery_cleanup_deferred",level="WARNING")
             self.succeeded=True;self.ready.emit(self.target,bundle)
         except LoadCancelled:
             pass
@@ -253,7 +294,7 @@ class SaveWorker(QThread):
             except LoadCancelled:
                 pass
             except Exception as recovery_error:
-                self.failed.emit('原文件被 Windows 拒绝覆盖；安全副本保存也失败。\n原文件未修改，编辑仍保留。\n'+str(recovery_error))
+                self.failed.emit('系统拒绝覆盖原文件；安全副本保存也失败。\n原文件未修改，编辑仍保留。\n'+str(recovery_error))
         except Exception as exc:
             self.failed.emit(str(exc))
 
@@ -295,7 +336,7 @@ class Viewer(QMainWindow):
         self._restoring_page = False
         self.zoom = 1.0
         self.fit_width = False
-        self.setWindowTitle('NotabilityEditor 0.7.10-Beta')
+        self.setWindowTitle('NotabilityEditor 0.8.0-Beta')
         self.setWindowIcon(QIcon(str(icon_path())))
         self.resize(1100,800)
         self.setMinimumSize(720,400)
@@ -392,8 +433,6 @@ class Viewer(QMainWindow):
         refresh_menu_state(self)
         from ui.ne_workspace import DesktopWorkspace
         self.workspace = DesktopWorkspace(self)
-        recovery_action=self.action(self,'恢复未保存的笔记…',self.recover_unsaved_note)
-        self.menus['文件'].addAction(recovery_action)
         refresh_menu_state(self)
         QTimer.singleShot(0,self.offer_recovery)
 
@@ -619,8 +658,10 @@ class Viewer(QMainWindow):
         self.tools[tool].setChecked(True);self.editor_panel.set_tool(tool)
         self.update_edit_settings();self.canvas.setEditTool(tool)
         if remember and self.prepared and self.prepared.path.lower().endswith('.ntb'):
-            self.color_settings.setValue('editor/last_tool', tool)
-            self.color_settings.sync()
+            if self.color_settings.value('editor/last_tool')!=tool:
+                # QSettings batches pending writes through the event loop.
+                # Do not force a disk flush into every toolbar click.
+                self.color_settings.setValue('editor/last_tool', tool)
         self.canvas.setFocus(Qt.FocusReason.OtherFocusReason)
         if tool=='read':self.statusBar().showMessage('阅读：按住页面拖动可平移，松手后短暂惯性滑动；阅读位置会自动记忆')
         if tool=='select':self.statusBar().showMessage('工具 → 选择：自由形状 / 矩形 · Shift 追加 · Alt 减选 · 选框内拖动 · Ctrl+Z 撤销')
@@ -774,6 +815,7 @@ class Viewer(QMainWindow):
         worker=SnapshotWorker(self.save_session,snapshot,self.prepared.path,self)
         self.snapshot_worker=worker
         worker.baseline_ready.connect(self.use_save_baseline)
+        worker.durable.connect(self.local_save_durable)
         worker.failed.connect(lambda message:self.statusBar().showMessage('本地恢复快照未完成：'+message,6000))
         def finished():
             if self.snapshot_worker is worker:self.snapshot_worker=None
@@ -788,17 +830,34 @@ class Viewer(QMainWindow):
             self.prepared.archive_path=path
             self.canvas.archive_path=path
 
+    def local_save_durable(self, revision):
+        if not self.save_session:return
+        self._local_saved_revision = max(getattr(self,'_local_saved_revision',-1),revision)
+        if self.saver:
+            newer = self._edit_revision > revision
+            self.statusBar().showMessage(
+                ('本次快照已保存到本机 · 新修改待保存；' if newer else '修改已保存到本机 · ')
+                + '正在后台更新 NTB，请等待完成后复制文件')
+
+
     def offer_recovery(self):
-        from editing.ne_save_session import scan_recoveries
+        from editing.ne_save_session import scan_recoveries,dismiss_recovery_notices
         if self.worker or self.prepared:return
-        scan=scan_recoveries()
+        scan=scan_recoveries(startup_only=True)
         self.show_recovery_issues(scan.issues)
         if scan.entries:
             choice=QMessageBox.question(self,'发现未保存的笔记',
-                '上次编辑留下了本地恢复快照。是否恢复为新的 NTB？原文件保持不变。',
+                '上次编辑留下了本地恢复快照。是否恢复为新的 NTB？原文件保持不变。\n'
+                '选择 No 后不再提醒这些快照，仍可从“设置 → 恢复未保存的笔记”手动恢复。',
                 QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.Yes)
             if choice==QMessageBox.StandardButton.Yes:self.recover_unsaved_note(scan=scan)
+            elif choice==QMessageBox.StandardButton.No:
+                try:
+                    dismiss_recovery_notices(scan.entries)
+                except (OSError,ValueError) as exc:
+                    diagnostic_exception('dismiss recovery notice',exc)
+                    self.statusBar().showMessage('未能保存恢复提醒选择：'+str(exc),8000)
 
     def show_recovery_issues(self,issues):
         if not issues:return
@@ -902,6 +961,8 @@ class Viewer(QMainWindow):
         return True
 
     def confirm_leave(self,after,continue_label="继续"):
+        from ui.ne_sticky_inline import commit_pending
+        if not commit_pending(self.canvas):return False
         if hasattr(self.canvas,'finishGesture'):self.canvas.finishGesture()
         draft_kind=self._unsaved_draft_kind()
         is_draft=draft_kind is not None
@@ -936,12 +997,17 @@ class Viewer(QMainWindow):
         if choice==CHOICE_SAVE:self.save_ntb(after=after)
         return False
 
+    @diagnostic_operation('dispatch_save')
     def save_ntb(self,after=None,save_as=False):
+        from ui.ne_sticky_inline import commit_pending
+        if not commit_pending(self.canvas):return
         if self.saver:
             if not save_as:
+                self.canvas.finishGesture()
                 self._save_queued = True
                 if after:self.after_save = after
                 self.statusBar().showMessage('正在后台保存，最新修改将在本次完成后继续保存…')
+                self.persist_recovery_snapshot()
             return
         if self.worker or self.pdf_importer or not self.prepared or not self.prepared.path.lower().endswith('.ntb'):return
         self.canvas.finishGesture()
@@ -1004,9 +1070,17 @@ class Viewer(QMainWindow):
                 QMessageBox.StandardButton.No)
             if choice!=QMessageBox.StandardButton.Yes:return
         try:
-            snapshot=capture_save(self.canvas,self._edit_revision,self.canvas.thumbnailBytes())
+            from rendering.ne_view_tiles import freeze_save_thumbnail
+            snapshot=capture_save(self.canvas,self._edit_revision)
+            from ui.ne_compatibility_notice import save_stroke_count,confirm_save_compatibility
+            if not confirm_save_compatibility(self,save_stroke_count(self.prepared,snapshot)):
+                self.statusBar().showMessage('已取消保存，编辑内容仍保留，可继续编辑')
+                return
+            thumbnail_job=freeze_save_thumbnail(self.canvas)
             data=snapshot.data
-            if ((data['native_image_changes'] or data['native_image_lock_changes'] or data['native_image_deletions'] or data['native_image_layer_changes'])
+            fallback_ids=(getattr(self.canvas,'sticky_fallback_ids',set())
+                          if self.canvas.page_edit_kind=='official_grouped_paper' else set())
+            if ((data['native_image_changes'] or data['native_image_lock_changes'] or (set(data['native_image_deletions'])-fallback_ids) or data['native_image_layer_changes'])
                     and plan is not None and self.canvas.page_edit_kind!='native_per_page'):
                 raise ValueError('此分组笔记的图片修改与页面调整需分次保存。当前编辑仍保留。')
         except Exception as exc:
@@ -1026,10 +1100,11 @@ class Viewer(QMainWindow):
         self.statusBar().addPermanentWidget(self._save_status)
         self.saver=SaveWorker(self.prepared.path,target,base_bundle=self.prepared.bundle_data,
                               expected_bundle=self.disk_bundle,parent=self,session=self.save_session,
-                              snapshot=snapshot,expected_stamp=self.disk_stamp,**data)
+                              snapshot=snapshot,expected_stamp=self.disk_stamp,thumbnail_job=thumbnail_job,**data)
         self.saver.progress.connect(self.save_progress.setValue)
         self.saver.progress.connect(status_progress.setValue)
         self.saver.baseline_ready.connect(self.use_save_baseline)
+        self.saver.durable.connect(self.local_save_durable)
         self.saver.ready.connect(self.saved_native)
         self.saver.failed.connect(lambda message:QMessageBox.warning(self,'保存失败，编辑内容仍保留',message))
         self.saver.finished.connect(self.save_finished)
@@ -1090,7 +1165,7 @@ class Viewer(QMainWindow):
             path,is_recovery,detail,show_path=notice
             if is_recovery:
                 show_copyable_path_notice(self,'已安全保存到新文件',
-                    'Windows 拒绝覆盖当前原文件。\n\n原文件保持不变，所有本次修改已保存到：\n'+path+
+                    '系统拒绝覆盖当前原文件。\n\n原文件保持不变，所有本次修改已保存到：\n'+path+
                     '\n\n当前编辑会话已切换到此文件，可继续编辑。\n\n覆盖失败诊断：\n'+
                     (detail or '未记录到系统错误码')+
                     '\n\n如需排查，可运行项目根目录的 DIAGNOSE_OVERWRITE.bat。',path)
@@ -1109,7 +1184,12 @@ class Viewer(QMainWindow):
             else:
                 QTimer.singleShot(0,after)
 
+    @diagnostic_operation('export_pdf')
     def export_to_pdf(self):
+        if self.saver:
+            self.save_ntb(after=self.export_to_pdf)
+            self.statusBar().showMessage('正在更新 NTB，完成后继续导出 PDF…')
+            return
         if self.worker or self.saver or not self.prepared:return
         if hasattr(self.canvas,'finishGesture'):self.canvas.finishGesture()
         source=Path(self.prepared.path).resolve()
@@ -1141,7 +1221,12 @@ class Viewer(QMainWindow):
         finally:
             progress.close()
 
+    @diagnostic_operation('export_note')
     def export_to_note(self):
+        if self.saver:
+            self.save_ntb(after=self.export_to_note)
+            self.statusBar().showMessage('正在更新 NTB，完成后继续导出 NOTE…')
+            return
         if self.worker or self.saver or not self.prepared:return
         if hasattr(self.canvas,'finishGesture'):self.canvas.finishGesture()
         source=Path(self.prepared.path).resolve()
@@ -1206,6 +1291,7 @@ class Viewer(QMainWindow):
         toolbar.addAction(action)
         return action
 
+    @diagnostic_operation('dispatch_pdf_import')
     def import_pdf_as_ntb(self, source=None):
         if hasattr(self,'workspace') and self.workspace.busy():return
         """Prepare an editable NTB with each PDF page as a background."""
@@ -1293,6 +1379,7 @@ class Viewer(QMainWindow):
         if path:
             self.open_file(path)
 
+    @diagnostic_operation('new_note')
     def create_new_note(self):
         if hasattr(self,'workspace') and self.workspace.busy():return
         if self.worker or self.saver or self.pdf_importer:
@@ -1369,6 +1456,7 @@ class Viewer(QMainWindow):
             return self.import_pdf_as_ntb(path)
         QMessageBox.warning(self,'不支持的文件格式','打开仅支持 NTB / NOTE，导入仅支持 PDF。')
 
+    @diagnostic_operation('open_note')
     def open_file(self,path,skip_leave_check=False):
         if file_action(path)!='open':
             QMessageBox.warning(self,'无法打开文件','打开文件仅支持 .ntb 与 .note。\n如需使用 PDF，请选择「导入 PDF」。')
@@ -1538,6 +1626,8 @@ class Viewer(QMainWindow):
         self.edit_changed()
         self.scroll.setWidgetResizable(False)
         self.scroll.setWidget(canvas)
+        self.editor_view.image_toolbar.attach(canvas)
+        self.editor_view.sticky_toolbar.attach(canvas)
         self._install_drop_target(canvas)
         self.page.setRange(1,count)
         self.page.setValue(1)
@@ -1857,6 +1947,10 @@ class Viewer(QMainWindow):
         if self._pending_new_note_draft:
             self._pending_new_note_draft.cleanup()
             self._pending_new_note_draft=None
+        daily_updates = getattr(self, '_daily_update_check', None)
+        if daily_updates is not None:
+            daily_updates.cancel()
+        self.color_settings.sync()
         event.accept()
 
     def restart_application(self):
@@ -1869,17 +1963,20 @@ def main():
         migration = migrate_user_data()
     except Exception as exc:
         migration = {'status': 'pending', 'errors': ['旧版数据迁移未开始：' + str(exc)]}
+    from infrastructure.ne_diagnostics import configure_qt
     install_diagnostics()
+    configure_qt()
     if migration.get('errors'):
         diagnostic_warning('Viewer data migration pending: ' + ' | '.join(migration['errors']))
     diagnostic_stage("Qt application creation")
     set_app_identity()
     QApplication.setAttribute(Qt.ApplicationAttribute.AA_CompressHighFrequencyEvents,False)
     QApplication.setAttribute(Qt.ApplicationAttribute.AA_CompressTabletEvents,False)
-    app = QApplication(sys.argv)
+    from platform_integration.ne_application import NativeApplication
+    app = NativeApplication(sys.argv)
     app.setOrganizationName('NotabilityEditor')
     app.setApplicationName('NotabilityEditor')
-    app.setApplicationVersion('0.7.10-Beta')
+    app.setApplicationVersion('0.8.0-Beta')
     app.setWindowIcon(QIcon(str(icon_path())))
     app.setStyleSheet(APP_STYLE)
     diagnostic_stage("main window creation")
@@ -1888,8 +1985,11 @@ def main():
     diagnostic_stage("main window shown")
     from settings.ne_free_notice import show_startup_notices
     def resume_startup():
-        if len(sys.argv)>1 and not sip.isdeleted(window) and window.isVisible():
-            window.handle_incoming_file(sys.argv[1])
+        if sip.isdeleted(window) or not window.isVisible():
+            return
+        app.finish_document_startup(window)
+        from settings.ne_daily_updates import schedule_daily_update_check
+        schedule_daily_update_check(window)
     QTimer.singleShot(0, lambda: show_startup_notices(window, finished=resume_startup))
     try:
         return app.exec()
@@ -1899,9 +1999,12 @@ def main():
         # leaving their C++ objects to QApplication/interpreter teardown can
         # crash SIP during wrapper cleanup after main() returns.
         diagnostic_stage("main window destruction")
+        app.stop_document_events()
         if not sip.isdeleted(window):
             sip.delete(window)
         diagnostic_stage("main window destroyed")
+        from infrastructure.ne_diagnostics import shutdown
+        shutdown()
 
 
 if __name__ == '__main__':

@@ -223,7 +223,10 @@ class PageEdits:
         hidden=set();added=[];edited=self.core.edited_pages()
         for page,key in enumerate(self.order):
             if key not in edited and key<len(self.initial):continue
-            strokes,changed=self.core.state(key)
+            if key<len(self.initial):
+                changed,strokes=self.core.save_page_changes(key)
+            else:
+                strokes,changed=self.core.state(key)
             # A copied page shares provenance IDs, not ownership of the source
             # events. Editing it must never erase the original page's ink.
             if key<len(self.initial):hidden.update(changed)

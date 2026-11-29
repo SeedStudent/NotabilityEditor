@@ -1,0 +1,4 @@
+# Native Apple Silicon, Python 3.11, macOS 14 or later.
+# ONNX Runtime 1.24.4 provides an arm64 wheel requiring macOS 14.
+-r requirements.txt
+pyinstaller==6.22.3

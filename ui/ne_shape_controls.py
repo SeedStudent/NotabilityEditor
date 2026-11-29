@@ -8,7 +8,7 @@ from ui.ne_colors import ColorPalette
 
 def build_controls(owner, panel):
     from ui.ne_toolbar import (FavoriteSwatches, CustomColorButton,
-                               restore_color, restore_number, tool_icon)
+                               restore_color, restore_number, tool_icon, icon_label)
     settings = owner.color_settings
     owner.shape_kind = settings.value('shape/kind', 'rectangle')
     if not isinstance(owner.shape_kind, str) or owner.shape_kind not in dict(SHAPES):
@@ -38,7 +38,7 @@ def build_controls(owner, panel):
         button.setAccessibleName(label)
         row.addWidget(button)
     panel.separator(row)
-    row.addWidget(QLabel('颜色'))
+    row.addWidget(icon_label('palette','颜色'))
     owner.shape_palette = ColorPalette(settings, 'shape', panel)
     def apply_color(color):
         owner.current_shape_color = color
@@ -62,7 +62,7 @@ def build_controls(owner, panel):
     custom.clicked.connect(choose_color)
     row.addWidget(custom)
     panel.separator(row)
-    row.addWidget(QLabel('线宽'))
+    row.addWidget(icon_label('width','线宽'))
     owner.shape_size = QDoubleSpinBox()
     owner.shape_size.setDecimals(1)
     owner.shape_size.setRange(.1, 128)
@@ -74,4 +74,4 @@ def build_controls(owner, panel):
     owner.shape_size.valueChanged.connect(lambda v: owner.remember_tool_setting('shape/width', v))
     row.addWidget(owner.shape_size)
     row.addStretch()
-    row.addWidget(QLabel('拖动绘制 · Shift 约束 · Esc 取消'))
+    row.addWidget(icon_label('info','拖动绘制 · Shift 约束 · Esc 取消'))

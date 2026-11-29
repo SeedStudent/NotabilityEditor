@@ -24,7 +24,8 @@ ASSOCIATION_BACKUP=r'Software\NotabilityViewer\AssociationBackup'
 _NOTABILITY_EXE=re.compile(r'^Notability(?:Viewer|Editor)(?:[-_. ].*)?\.exe$',re.IGNORECASE)
 
 def icon_path():
-    return Path(__file__).resolve().parent.parent/'assets'/'notability-viewer.ico'
+    name = 'notability-viewer.ico' if sys.platform == 'win32' else 'notability-viewer.svg'
+    return Path(__file__).resolve().parent.parent/'assets'/name
 
 def set_app_identity():
     if sys.platform=='win32':

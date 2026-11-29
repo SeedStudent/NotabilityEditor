@@ -176,8 +176,8 @@ def merge_library(base, local, remote):
 
 
 def library_index_path():
-    base = Path(os.environ.get('LOCALAPPDATA') or Path.home() / '.local' / 'share')
-    return base / 'NotabilityEditor' / 'home-library.json'
+    from platform_integration.ne_paths import data_directory
+    return data_directory() / 'home-library.json'
 
 
 def validate_library(data):
@@ -212,6 +212,8 @@ def write_atomic(path, content):
             output.flush()
             os.fsync(output.fileno())
         os.replace(name, path)
+        from core.ne_durable import sync_directory
+        sync_directory(path.parent)
     finally:
         if name is not None:
             name.unlink(missing_ok=True)

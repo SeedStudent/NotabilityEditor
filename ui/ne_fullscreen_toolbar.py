@@ -1,11 +1,12 @@
 """Large fullscreen controls with reversible, previewed edge docking."""
-from PyQt6.QtCore import Qt,QPoint,QRect,QRectF,QSize
-from PyQt6.QtGui import QAction,QActionGroup,QColor,QFont,QPainter,QPen,QPixmap,QIcon
+from PyQt6.QtCore import Qt,QPoint,QRect,QRectF,QSize,QTimer,QEvent
+from PyQt6.QtGui import QAction,QActionGroup,QColor,QFont,QPainter,QPen,QPixmap,QIcon,QPainterPath,QRegion
 from PyQt6.QtSvg import QSvgRenderer
 from PyQt6.QtCore import QByteArray
 from PyQt6 import sip
 from PyQt6.QtWidgets import (QApplication,QWidget,QFrame,QToolBar,QToolButton,QLabel,
-    QBoxLayout,QHBoxLayout,QVBoxLayout,QGridLayout,QScrollArea,QSizePolicy)
+    QBoxLayout,QHBoxLayout,QVBoxLayout,QGridLayout,QScrollArea,QSizePolicy,
+    QAbstractButton,QAbstractSpinBox,QComboBox,QSlider)
 from ui.ne_style import style_menu
 from PyQt6.QtWidgets import QMenu
 
@@ -111,6 +112,39 @@ class ToolbarContents(QWidget):
     def minimumSizeHint(self):return self.sizeHint()
 
 
+class MergedToolbar(QWidget):
+    """One shaped container for the primary tools and their secondary row."""
+    def __init__(self,parent):
+        super().__init__(parent)
+        self.outline=QPainterPath()
+        self.setAccessibleName('全屏工具与设置')
+        self.hide()
+
+    def set_sections(self,primary,secondary=None):
+        bounds=primary.united(secondary) if secondary is not None else primary
+        offset=bounds.topLeft()
+        local_primary=primary.translated(-offset)
+        local_secondary=secondary.translated(-offset) if secondary is not None else None
+        region=QRegion(local_primary)
+        outline=QPainterPath();outline.addRect(QRectF(local_primary))
+        if local_secondary is not None:
+            region=region.united(QRegion(local_secondary))
+            extra=QPainterPath();extra.addRect(QRectF(local_secondary))
+            outline=outline.united(extra)
+        self.setGeometry(bounds)
+        self.setMask(region)
+        self.outline=outline
+        self.update()
+        return local_primary,local_secondary
+
+    def paintEvent(self,event):
+        painter=QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QPen(QColor('#dce5f1'),1))
+        painter.setBrush(QColor('white'))
+        painter.drawPath(self.outline)
+
+
 class FullscreenToolbar:
     POSITIONS={'bottom':('底部',Qt.ToolBarArea.BottomToolBarArea),
                'top':('顶部',Qt.ToolBarArea.TopToolBarArea),
@@ -120,13 +154,20 @@ class FullscreenToolbar:
 
     def __init__(self,view):
         self.view=view;self.owner=o=view.owner;self.drag=None;self.settings_host=None
+        self.settings_serial=0
         self.position=o.color_settings.value(self.SETTING,'bottom')
         if not isinstance(self.position,str) or self.position not in self.POSITIONS:self.position='bottom'
         self.bar=QToolBar('全屏工具栏',o);self.bar.setObjectName('fullscreenToolbar')
         self.bar.setMovable(False);self.bar.setFloatable(False)
         self.bar.setAllowedAreas(Qt.ToolBarArea.AllToolBarAreas)
         self.bar.setStyleSheet('QToolBar{background:#fff;border:1px solid #dce5f1;padding:0;spacing:0;} QScrollArea{border:0;background:#fff;} QScrollBar:horizontal{height:9px;} QScrollBar:vertical{width:9px;}')
-        self.root=ToolbarContents();self.outer=QBoxLayout(QBoxLayout.Direction.LeftToRight,self.root)
+        self.group=MergedToolbar(o)
+        self.geometry_timer=QTimer(o);self.geometry_timer.setSingleShot(True)
+        self.geometry_timer.timeout.connect(self.sync_group)
+        self.secondary_rect=None
+        self.settings_anchor=None
+        self.settings_vertical=None
+        self.root=ToolbarContents(self.group);self.outer=QBoxLayout(QBoxLayout.Direction.LeftToRight,self.root)
         self.outer.setContentsMargins(6,6,6,6);self.outer.setSpacing(4)
         self.grip=DragGrip(self);self.outer.addWidget(self.grip,0,Qt.AlignmentFlag.AlignCenter)
         self.scroller=QScrollArea();self.scroller.setWidgetResizable(True);self.scroller.setFrameShape(QFrame.Shape.NoFrame)
@@ -139,6 +180,7 @@ class FullscreenToolbar:
         for key,action in o.tools.items():
             label='胶带' if key=='tape' else action.text()
             b=FullscreenButton(key,label,action);self.buttons[key]=b;self.tools_layout.addWidget(b)
+            b.clicked.connect(lambda checked=False,k=key:self.show_tool_settings(k))
         self.body.addWidget(self.tools,0,Qt.AlignmentFlag.AlignCenter)
         self.commands=QWidget();self.commands_layout=QGridLayout(self.commands)
         self.commands_layout.setContentsMargins(0,0,0,0);self.commands_layout.setSpacing(4)
@@ -165,30 +207,46 @@ class FullscreenToolbar:
         for key,(label,area) in self.POSITIONS.items():
             action=QAction(label,self.position_menu);action.setCheckable(True);group.addAction(action)
             action.triggered.connect(lambda checked=False,k=key:self.place(k));self.position_menu.addAction(action);self.position_actions[key]=action
-        self.preference_menu=o.menus['设置'].addMenu('全屏工具栏位置');style_menu(self.preference_menu)
-        self.preference_menu.addActions(list(self.position_actions.values()))
         self.position_button.setMenu(self.position_menu);self.position_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self.exit=FullscreenButton('collapse',action=view.action)
         footer.addWidget(self.position_button);footer.addWidget(self.exit)
         self.outer.addWidget(self.footer,0,Qt.AlignmentFlag.AlignCenter)
-        self.bar.addWidget(self.root);self.bar.hide();o.addToolBar(self.POSITIONS[self.position][1],self.bar)
+        # The dock keeps a stable footprint; both visible rows belong to the
+        # single group above it, so collapsing cannot shift the note canvas.
+        self.placeholder=ToolbarContents()
+        self.bar.addWidget(self.placeholder);self.bar.hide();o.addToolBar(self.POSITIONS[self.position][1],self.bar)
         self.preview=DockPreview(o)
-        self.popup=QFrame(o,Qt.WindowType.Popup);self.popup.setObjectName('fullscreenSettings')
-        self.popup.setStyleSheet(o.editor_panel.styleSheet()+' QFrame#fullscreenSettings{background:white;border:1px solid #cbd5e1;border-radius:12px;}')
-        popup_layout=QVBoxLayout(self.popup);popup_layout.setContentsMargins(12,8,12,10);popup_layout.setSpacing(4)
-        header=QHBoxLayout();self.title=QLabel();header.addWidget(self.title);header.addStretch()
-        close=QToolButton();close.setText('关闭');close.setMinimumSize(44,36);close.clicked.connect(self.popup.hide);header.addWidget(close)
-        popup_layout.addLayout(header)
+        # A child overlay does not grab input. The first press on the paper
+        # both dismisses this row and reaches the existing drawing handler.
+        self.popup=QFrame(self.group);self.popup.setObjectName('fullscreenSettings')
+        self.popup.hide()
+        self.popup_style=o.editor_panel.styleSheet()
+        self.popup.setStyleSheet(self.popup_style+' QFrame#fullscreenSettings{background:transparent;border:0;border-radius:0;} QWidget#toolSettings{background:transparent;border:0;border-radius:0;}')
+        popup_layout=QVBoxLayout(self.popup);popup_layout.setContentsMargins(8,6,8,6);popup_layout.setSpacing(0)
+        # Extend the docked toolbar as a connected second row, without a
+        # separate popup heading, rounded card, gap, or input grab. Keep it
+        # over the paper so collapsing cannot move the first stroke's target.
+        self.title=QLabel(self.popup);self.title.hide()
         self.settings_scroll=QScrollArea();self.settings_scroll.setWidgetResizable(True)
+        self.settings_scroll.setStyleSheet('QScrollArea{background:white;border:0;} QScrollArea>QWidget>QWidget{background:white;}')
         self.settings_scroll.setFrameShape(QFrame.Shape.NoFrame);self.settings_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         popup_layout.addWidget(self.settings_scroll)
         o.editor_panel.settings.currentChanged.connect(self.sync_settings)
-        for action in o.tools.values():action.toggled.connect(self.sync_settings)
+        for action in o.tools.values():
+            action.toggled.connect(lambda checked:self.hide_settings() if checked else None)
+        for button in o.editor_panel.settings.findChildren(QAbstractButton):
+            button.clicked.connect(self.complete_settings)
+        for control in o.editor_panel.settings.findChildren(QAbstractSpinBox):
+            control.editingFinished.connect(self.complete_settings)
+        for control in o.editor_panel.settings.findChildren(QComboBox):
+            control.activated.connect(self.complete_settings)
+        for control in o.editor_panel.settings.findChildren(QSlider):
+            control.sliderReleased.connect(self.complete_settings)
         o.gpu.changed.connect(self.sync_commands,Qt.ConnectionType.QueuedConnection)
         self.apply_layout()
 
     def apply_layout(self):
-        side=self.position in ('left','right');self.root.side=side
+        side=self.position in ('left','right');self.root.side=side;self.placeholder.side=side
         for widget in (self.content,self.tools,self.commands):widget.setMinimumSize(0,0)
         direction=QBoxLayout.Direction.TopToBottom if side else QBoxLayout.Direction.LeftToRight
         self.outer.setDirection(direction);self.body.setDirection(direction);self.tools_layout.setDirection(direction)
@@ -206,22 +264,27 @@ class FullscreenToolbar:
                 self.footer_layout.insertWidget(index,widget);widget.show()
         if side:
             self.root.setMinimumSize(64,0);self.root.setMaximumSize(64,16777215)
+            self.placeholder.setMinimumSize(64,0);self.placeholder.setMaximumSize(64,16777215)
             self.root.setSizePolicy(QSizePolicy.Policy.Fixed,QSizePolicy.Policy.Expanding)
             self.scroller.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
             self.scroller.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         else:
             self.root.setMinimumSize(0,76);self.root.setMaximumSize(16777215,76)
+            self.placeholder.setMinimumSize(0,76);self.placeholder.setMaximumSize(16777215,76)
             self.root.setSizePolicy(QSizePolicy.Policy.Expanding,QSizePolicy.Policy.Fixed)
             self.scroller.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
             self.scroller.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         for widget,layout in ((self.tools,self.tools_layout),(self.commands,self.commands_layout),(self.content,self.body)):
             layout.invalidate();widget.setMinimumSize(layout.minimumSize());widget.updateGeometry()
         self.outer.invalidate();self.root.updateGeometry()
+        self.placeholder.updateGeometry()
+        self.configure_settings_layout()
         for key,action in self.position_actions.items():action.setChecked(key==self.position)
         self.sync_commands()
 
     def sync_commands(self,*args):
         if sip.isdeleted(self.owner):return
+        self.schedule_geometry()
         visible=self.view.saved is not None and self.position in ('left','right') and not self.bar.isHidden()
         self.corner.setVisible(visible)
         if visible:
@@ -230,37 +293,164 @@ class FullscreenToolbar:
             self.corner.move(max(4,viewport.width()-self.corner.width()-12),12)
             self.corner.raise_()
 
+    def schedule_geometry(self):
+        if not self.geometry_timer.isActive():self.geometry_timer.start(0)
+
+    def sync_group(self):
+        if sip.isdeleted(self.owner):return
+        if self.view.saved is None or self.bar.isHidden():
+            self.group.hide();return
+        primary=QRect(self.bar.mapTo(self.owner,QPoint()),self.bar.size())
+        secondary=None
+        if not self.popup.isHidden():
+            button=self.settings_anchor or self.options
+            anchor=button.mapTo(self.root,button.rect().center())+primary.topLeft()+QPoint(1,1)
+            horizontal=self.position in ('top','bottom')
+            width=primary.width() if horizontal else min(272,max(1,self.owner.width()-primary.width()+1))
+            height=74 if horizontal else min(max(74,self.settings_host.height()+14),max(74,self.owner.height()-16))
+            if self.position=='top':point=QPoint(primary.left(),primary.bottom())
+            elif self.position=='bottom':point=QPoint(primary.left(),primary.top()-height+1)
+            elif self.position=='left':point=QPoint(primary.right(),anchor.y()-height//2)
+            else:point=QPoint(primary.left()-width+1,anchor.y()-height//2)
+            point.setX(max(0,min(point.x(),self.owner.width()-width)))
+            point.setY(max(0,min(point.y(),self.owner.height()-height)))
+            secondary=QRect(point,QSize(width,height))
+        self.secondary_rect=secondary
+        local_primary,local_secondary=self.group.set_sections(primary,secondary)
+        self.root.setGeometry(local_primary.adjusted(1,1,-1,-1));self.root.show()
+        if self.position in ('top','bottom'):
+            extra=self.scroller.horizontalScrollBar().sizeHint().height() if self.scroller.horizontalScrollBar().maximum()>0 else 0
+            height=76+extra
+            if self.placeholder.minimumHeight()!=height:
+                self.root.setFixedHeight(height);self.placeholder.setFixedHeight(height)
+                self.placeholder.updateGeometry();self.schedule_geometry()
+        if local_secondary is not None:self.popup.setGeometry(local_secondary)
+        self.group.show();self.group.raise_()
+
     def enter(self):
         settings=self.owner.editor_panel.settings;self.settings_minimum=settings.minimumWidth()
+        self.settings_maximum=settings.maximumWidth();self.settings_height=settings.height()
         self.owner.editor_panel.layout().removeWidget(settings);self.settings_scroll.setWidget(settings)
-        self.settings_host=settings;self.sync_settings();self.bar.show();self.sync_commands()
+        self.settings_host=settings;self.configure_settings_layout();self.sync_settings();self.bar.show();self.sync_commands()
 
     def leave(self):
-        self.cancel_drag();self.popup.hide();self.bar.hide();self.corner.hide()
+        self.cancel_drag();self.hide_settings();self.bar.hide();self.corner.hide()
+        self.geometry_timer.stop();self.group.hide()
         if self.settings_host is not None:
+            self.configure_settings_layout(vertical=False)
             settings=self.settings_scroll.takeWidget();settings.setMinimumWidth(self.settings_minimum)
+            settings.setMaximumWidth(self.settings_maximum);settings.setFixedHeight(self.settings_height)
             self.owner.editor_panel.layout().addWidget(settings);settings.show();self.settings_host=None
+
+    def configure_settings_layout(self,vertical=None):
+        if self.settings_host is None:return
+        vertical=self.position in ('left','right') if vertical is None else vertical
+        if self.settings_vertical==vertical:
+            self.sync_settings();return
+        self.settings_vertical=vertical
+        direction=QBoxLayout.Direction.TopToBottom if vertical else QBoxLayout.Direction.LeftToRight
+        for page,row in self.owner.editor_panel.pages.values():
+            row.setDirection(direction)
+            for index in range(row.count()):
+                widget=row.itemAt(index).widget()
+                if widget is None:continue
+                if type(widget) is QFrame and widget.width()==1 and widget.height()==22:
+                    widget._fullscreen_separator=True
+                if getattr(widget,'_fullscreen_separator',False):
+                    widget.setFixedSize(180,1) if vertical else widget.setFixedSize(1,22)
+                if isinstance(widget,QLabel):
+                    if not hasattr(widget,'_normal_word_wrap'):widget._normal_word_wrap=widget.wordWrap()
+                    widget.setWordWrap(True if vertical else widget._normal_word_wrap)
+            row.invalidate()
+        self.settings_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded if vertical else Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.settings_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff if vertical else Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        if not vertical:
+            self.settings_host.setMaximumWidth(self.settings_maximum)
+            self.settings_host.setFixedHeight(self.settings_height)
+        self.sync_settings()
 
     def sync_settings(self,*args):
         if self.settings_host is None:return
         settings=self.settings_host;page=settings.currentWidget()
-        if page and page.layout():settings.setMinimumWidth(max(360,page.layout().minimumSize().width()))
-        current=next((a.text() for a in self.owner.tools.values() if a.isChecked()),'工具')
+        if page and page.layout():
+            if self.settings_vertical:
+                # QMainWindow may still report the previous horizontal dock's
+                # width while changing edges. Use the configured side footprint.
+                width=max(1,min(272,self.owner.width()-self.root.maximumWidth()-8+1)-28)
+                settings.setFixedWidth(width)
+                height=max(page.layout().minimumSize().height(),page.layout().heightForWidth(width),46)
+                settings.setFixedHeight(height)
+            else:settings.setMinimumWidth(max(360,page.layout().minimumSize().width()))
+        key=next((key for key,(widget,row) in self.owner.editor_panel.pages.items() if widget is page),None)
+        current=self.owner.tools[key].text() if key else '工具'
         self.title.setText(current+'设置')
 
-    def show_settings(self):
+    def hide_settings(self):
+        if hasattr(self.view,'sticky_toolbar'):self.view.sticky_toolbar.schedule_sync()
+        self.settings_serial+=1
+        if self.popup.isHidden():return
+        self.popup.hide()
+        self.secondary_rect=None
+        self.sync_group()
+        if self.settings_host is not None:
+            current=next((key for key,action in self.owner.tools.items() if action.isChecked()),'read')
+            self.owner.editor_panel.set_tool(current)
+
+    def complete_settings(self,*args):
+        if self.popup.isHidden():return
+        serial=self.settings_serial
+        def finish():
+            if sip.isdeleted(self.owner) or serial!=self.settings_serial:return
+            self.hide_settings()
+        # Let the control apply its choice before hiding or losing focus.
+        # A queued completion from an old row must not close a newly opened one.
+        QTimer.singleShot(0,finish)
+
+    def settings_event(self,obj,event):
+        if event.type() not in (QEvent.Type.MouseButtonRelease,QEvent.Type.Wheel):return
+        if self.popup.isHidden() or not obj.isWidgetType():return
+        if not self.popup.isAncestorOf(obj):return
+        if event.type()==QEvent.Type.MouseButtonRelease and event.button()==Qt.MouseButton.LeftButton:
+            widget=obj
+            while widget is not self.popup:
+                if isinstance(widget,QAbstractButton):
+                    # Menus complete only after a concrete action is selected.
+                    if isinstance(widget,QToolButton) and widget.menu() is not None:return
+                    if widget.isEnabled() and widget.rect().contains(widget.mapFrom(obj,event.position().toPoint())):
+                        self.complete_settings()
+                    return
+                widget=widget.parentWidget()
+            # Spin-box arrow buttons belong to the spin box itself; clicking
+            # its line edit must leave time to finish typing the number.
+            if isinstance(obj,QAbstractSpinBox):self.complete_settings()
+        elif event.type()==QEvent.Type.Wheel and isinstance(obj,QAbstractSpinBox):
+            self.complete_settings()
+
+    def show_tool_settings(self,key):
+        if self.view.saved is None or self.settings_host is None or self.view.busy_gesture():return
+        button=self.buttons.get(key)
+        if button is None or not button.isEnabled():return
+        if key=='read':
+            self.hide_settings();return
+        if not self.settings_host.isEnabled():return
+        # Only the toolbar click handler opens this tool's shared controls.
+        self.owner.editor_panel.set_tool(key)
+        self.show_settings(button)
+
+    def show_settings(self,anchor_button=None):
+        if hasattr(self.view,'sticky_toolbar'):self.view.sticky_toolbar.schedule_sync()
         if self.view.saved is None or self.settings_host is None or self.view.busy_gesture():return
         if not self.settings_host.isEnabled():return
-        self.sync_settings();self.popup.resize(min(1000,max(320,self.owner.width()-32)),130)
-        anchor=self.options.mapToGlobal(self.options.rect().center())
-        if self.position=='bottom':point=QPoint(anchor.x()-self.popup.width()//2,self.bar.mapToGlobal(QPoint()).y()-self.popup.height()-8)
-        elif self.position=='top':point=QPoint(anchor.x()-self.popup.width()//2,self.bar.mapToGlobal(QPoint(0,self.bar.height())).y()+8)
-        elif self.position=='left':point=QPoint(self.bar.mapToGlobal(QPoint(self.bar.width(),0)).x()+8,anchor.y()-self.popup.height()//2)
-        else:point=QPoint(self.bar.mapToGlobal(QPoint()).x()-self.popup.width()-8,anchor.y()-self.popup.height()//2)
-        screen=QApplication.screenAt(anchor) or self.owner.screen();available=screen.availableGeometry()
-        point.setX(max(available.left()+8,min(point.x(),available.right()-self.popup.width()-7)))
-        point.setY(max(available.top()+8,min(point.y(),available.bottom()-self.popup.height()-7)))
-        self.popup.move(point);self.popup.show();self.popup.raise_()
+        self.settings_serial+=1
+        if not isinstance(anchor_button,QWidget):
+            key=next((key for key,action in self.owner.tools.items() if action.isChecked()),'read')
+            if key=='read':
+                self.hide_settings();return
+            self.owner.editor_panel.set_tool(key)
+            anchor_button=self.buttons.get(key,self.options)
+        self.sync_settings()
+        self.settings_anchor=anchor_button
+        self.popup.show();self.sync_group();self.popup.raise_()
 
     def place(self,position):
         if not isinstance(position,str) or position not in self.POSITIONS:return False
@@ -269,7 +459,7 @@ class FullscreenToolbar:
             return False
         if position!=self.position:
             fullscreen=self.view.saved is not None
-            self.popup.hide()
+            self.hide_settings()
             if fullscreen:self.view.capture_anchor()
             self.position=position
             self.owner.addToolBar(self.POSITIONS[position][1],self.bar);self.apply_layout();self.bar.setVisible(fullscreen)
@@ -286,7 +476,7 @@ class FullscreenToolbar:
         if self.drag is None:return
         if not self.drag['active']:
             if (point-self.drag['start']).manhattanLength()<QApplication.startDragDistance():return
-            self.drag['active']=True;self.popup.hide();self.grip.grabMouse();self.grip.setCursor(Qt.CursorShape.ClosedHandCursor)
+            self.drag['active']=True;self.hide_settings();self.grip.grabMouse();self.grip.setCursor(Qt.CursorShape.ClosedHandCursor)
         local=self.owner.mapFromGlobal(point);rect=self.owner.rect()
         if not rect.contains(local):
             self.drag['candidate']=None;self.preview.hide();return

@@ -152,7 +152,7 @@ class FreeSoftwareNotice(QDialog):
 
 
 def show_free_software_notice(owner, *, finished=None):
-    if sys.platform != 'win32' or not getattr(sys, 'frozen', False):
+    if sys.platform not in ('win32', 'darwin') or not getattr(sys, 'frozen', False):
         if finished:
             finished()
         return None

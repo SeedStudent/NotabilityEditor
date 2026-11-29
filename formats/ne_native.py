@@ -10,7 +10,8 @@ from pathlib import Path
 from zipfile import ZipFile
 from core.ne_safecommit import replace_with_retry
 import formats.ne_ntb as n
-from core.ne_save_work import checked_once
+from core.ne_save_work import checked_once, stage
+from core.ne_archive_proof import read_bundle
 
 class NativeWriteError(ValueError):pass
 
@@ -143,13 +144,46 @@ def outline_blob(points,origin):
         for index,(x,y) in enumerate(points))
 
 
-def build_bundle(data,hidden,added,*,new_title=None,native_image_lock_events=None,native_image_deletions=None,native_image_layer_changes=None):
-    from formats.ne_bundle_identity import repair_generated_namespaces
-    data=repair_generated_namespaces(data)
-    native_image_layer_changes=native_image_layer_changes or {}
-    native_image_lock_events=native_image_lock_events or {}
-    native_image_deletions=set(native_image_deletions or ())
-    if not hidden and not added and new_title is None and not native_image_lock_events and not native_image_deletions and not native_image_layer_changes:return data
+@checked_once
+def _maximum_native_layer(data):
+    buf,_,events=read_structure(data)
+    return max((state.get('z_index',0) for state in n.native_image_event_state(events,buf).values()),default=0)
+
+
+def _verify_preserved_append(data,result,root,events,vector,new_offsets,shift):
+    """Prove old bytes and every relocated pointer, then validate new tables.
+
+    Old event schemas were checked on input. Their bytes and relative
+    offsets are unchanged after relocation; re-instantiating all old tables
+    is unnecessary once this byte/pointer identity has been established.
+    """
+    import numpy as np
+    verify=n.Buffer(result);header=n.table_at(verify,verify.u32(0))
+    count=len(events)+len(new_offsets)
+    if (header is None or not header.field(6) or
+            header.field(6)+verify.u32(header.field(6))!=vector or
+            not verify.valid(vector,4+count*4) or verify.u32(vector)!=count or
+            result[shift:]!=data):
+        raise NativeWriteError('写入后的结构或保留数据校验失败')
+    for slot in (3,5):
+        old=root.field(slot);new=header.field(slot)
+        if bool(old)!=bool(new) or (old and new+verify.u32(new)!=old+root.buf.u32(old)+shift):
+            raise NativeWriteError('根对象引用迁移校验失败')
+    actual=np.frombuffer(result,dtype='<u4',count=count,offset=vector+4).astype('uint64')
+    actual+=np.arange(count,dtype='uint64')*4+(vector+4)
+    expected=np.fromiter((off+shift for off,_ in events),dtype='uint64',count=len(events))
+    if not np.array_equal(actual[:len(events)],expected) or not np.array_equal(actual[len(events):],new_offsets):
+        raise NativeWriteError('事件引用迁移校验失败')
+    if any(n.table_at(verify,off,'op') is None for off in new_offsets):
+        raise NativeWriteError('新增事件结构校验失败')
+
+
+from collections import namedtuple
+_AppendContext=namedtuple('_AppendContext',['data', 'buf', 'events', 'grouped_pages', 'grouped_pdf', 'grouped_pdf_layout', 'ids', 'last_time', 'modern', 'page_base', 'page_count', 'page_ids', 'paper_layout', 'root'])
+
+
+@checked_once
+def _append_context(data):
     buf,root,events=read_structure(data)
     version = buf.u16(root.field(7)) if root.field(7) and buf.valid(root.field(7), 2) else None
     # V18 has a legacy grouped-page layout. For newer versions, validate
@@ -230,13 +264,25 @@ def build_bundle(data,hidden,added,*,new_title=None,native_image_lock_events=Non
     else:
         if len(page_ranges)!=1:raise NativeWriteError('页面分组结构尚未验证写入')
         page_base,page_count=page_ranges[0]
+    return _AppendContext(data,buf,events,grouped_pages,grouped_pdf,grouped_pdf_layout,ids,last_time,modern,page_base,page_count,page_ids,paper_layout,root)
+
+
+def build_bundle(data,hidden,added,*,new_title=None,native_image_lock_events=None,native_image_deletions=None,native_image_layer_changes=None):
+    from formats.ne_bundle_identity import repair_generated_namespaces
+    data=repair_generated_namespaces(data)
+    native_image_layer_changes=native_image_layer_changes or {}
+    native_image_lock_events=native_image_lock_events or {}
+    native_image_deletions=set(native_image_deletions or ())
+    if not hidden and not added and new_title is None and not native_image_lock_events and not native_image_deletions and not native_image_layer_changes:return data
+    data,buf,events,grouped_pages,grouped_pdf,grouped_pdf_layout,ids,last_time,modern,page_base,page_count,page_ids,paper_layout,root = _append_context(data)
     for sequence in hidden:
         if sequence not in ids or data[ids[sequence][1].field(4)] not in (15,18):raise NativeWriteError('擦除目标不是笔迹或形状事件')
     if native_image_deletions:
-        if len(native_image_deletions)>5000:raise NativeWriteError('单次隐藏原生图片数量过多')
+        if len(native_image_deletions)>5000:raise NativeWriteError('单次隐藏原生对象数量过多')
         for ident in native_image_deletions:
-            if type(ident) is not int or ident not in ids or data[ids[ident][1].field(4)]!=22:
-                raise NativeWriteError('隐藏目标不是本 NTB 的原生图片事件')
+            if (type(ident) is not int or ident not in ids
+                    or data[ids[ident][1].field(4)] not in (22,32)):
+                raise NativeWriteError('隐藏目标不是本 NTB 的原生图片或便签箭头')
         if native_image_deletions & n.hidden_image_event_ids(events,buf):
             raise NativeWriteError('原生图片已隐藏，不能重复删除')
     for page,stroke in added:
@@ -254,8 +300,7 @@ def build_bundle(data,hidden,added,*,new_title=None,native_image_lock_events=Non
         # The preview puts new annotations above native pictures, including
         # pictures with an explicit zIndex greater than the wall-clock time.
         # Missing stroke zIndex falls back to its event timestamp on reopen.
-        layers=n.native_image_event_state(events,buf)
-        timestamp=max(timestamp,max((s.get('z_index',0) for s in layers.values()),default=0)+1)
+        timestamp=max(timestamp,_maximum_native_layer(data)+1)
         if timestamp+count>=2**64:
             raise NativeWriteError('图层编号已达到上限，无法在现有图片上方安全添加笔迹')
     new_offsets=[]
@@ -383,10 +428,13 @@ def build_bundle(data,hidden,added,*,new_title=None,native_image_lock_events=Non
     for i,(offset,_) in enumerate(events):builder.uoffset(vector+4+4*i,offset+shift)
     for i,offset in enumerate(new_offsets,len(events)):builder.uoffset(vector+4+4*i,offset)
     result=bytes(builder.data)
+    if not (hidden or native_image_deletions or native_image_lock_events or native_image_layer_changes or new_title is not None):
+        _verify_preserved_append(data,result,root,events,vector,new_offsets,shift)
+        return result
     verify,verified_root,written=read_structure(result)
     if len(written)!=count or result[shift:]!=data:raise NativeWriteError('写入后的结构校验失败')
-    if not hidden<=n.hidden_stroke_event_ids(written,verify):raise NativeWriteError('擦除事件回读校验失败')
-    if not native_image_deletions<=n.hidden_image_event_ids(written,verify):
+    if hidden and not hidden<=n.hidden_stroke_event_ids(written,verify):raise NativeWriteError('擦除事件回读校验失败')
+    if native_image_deletions and not native_image_deletions<=n.hidden_image_event_ids(written,verify):
         raise NativeWriteError('原生图片隐藏事件写入后校验失败')
     if native_image_lock_events:
         states=n.native_image_event_state(written,verify)
@@ -407,7 +455,7 @@ from core.ne_save_work import save_operation
 
 
 @save_operation
-def write_ntb(source,target,hidden,added,progress=lambda value:None,cancelled=lambda:False,thumbnail=None,*,base_bundle=None,expected_bundle=None,page_plan=None,effective_target=None,effective_source=None,native_image_changes=None,native_image_lock_changes=None,native_image_deletions=None,native_image_layer_changes=None):
+def write_ntb(source,target,hidden,added,progress=lambda value:None,cancelled=lambda:False,thumbnail=None,*,base_bundle=None,expected_bundle=None,page_plan=None,effective_target=None,effective_source=None,native_image_changes=None,native_image_lock_changes=None,native_image_deletions=None,native_image_layer_changes=None,image_payload=None,before_commit=lambda:None):
     """Stage and validate a complete ZIP before replacing the destination.
 
     The GUI keeps the opened bundle as its editing baseline across saves, so
@@ -422,8 +470,33 @@ def write_ntb(source,target,hidden,added,progress=lambda value:None,cancelled=la
         if cancelled():raise LoadCancelled()
         progress(value)
     check(0)
+    stage("baseline_and_bundle")
     combined_images = bool(page_plan is not None and (native_image_changes or
         native_image_lock_changes or native_image_deletions or native_image_layer_changes))
+    if (combined_images and native_image_deletions and not
+            (native_image_changes or native_image_lock_changes or native_image_layer_changes)):
+        # Editable sticky notes replace their verified native PNG fallback.
+        # Mark those baseline blocks hidden BEFORE grouped-paper copying, so
+        # copies cannot resurrect them. Other native image edits keep the
+        # existing structural-write restrictions.
+        from images.ne_sticky import MANIFEST as STICKY_MANIFEST
+        from formats.ne_grouped_paper import native_paper_info,NativePaperError
+        with ZipFile(source) as probe:
+            candidate=base_bundle if base_bundle is not None else probe.read('noteBundle')
+            try:native_paper_info(candidate)
+            except NativePaperError:pass
+            else:
+                if any(name in probe.namelist() for name in (STICKY_MANIFEST,'NotabilityEditor/rich-text.json')):
+                    import json
+                    metadata={'records':[]}
+                    for name in (STICKY_MANIFEST,'NotabilityEditor/rich-text.json'):
+                        if name in probe.namelist():metadata['records'].extend(json.loads(probe.read(name)).get('records',[]))
+                    owned={r['event'] for r in metadata.get('records',[])}
+                    owned.update(value for r in metadata.get('records',[])
+                                 for value in r.get('connectors',()))
+                    if set(native_image_deletions)<=owned:
+                        base_bundle=build_bundle(candidate,set(),[],native_image_deletions=native_image_deletions)
+                        native_image_deletions=None;combined_images=False
     if combined_images:
         # Image deltas refer to the opened document's stable page identities.
         # Only the checked per-page writer can preserve these while reordering.
@@ -476,6 +549,27 @@ def write_ntb(source,target,hidden,added,progress=lambda value:None,cancelled=la
                     native_paper = True
         # ALL ZipFile handles above have now been closed.
         if native_paper:
+            if image_payload is not None:
+                descriptor,native_stage=tempfile.mkstemp(
+                    prefix='.ne-paper-',suffix='.ntb',dir=target.parent)
+                os.close(descriptor)
+                try:
+                    save_native_paper(
+                        source,native_stage,page_plan,hidden,added,thumbnail,
+                        base_bundle=base_bundle,expected_bundle=expected_bundle,
+                        progress=progress,cancelled=cancelled,
+                        effective_target=effective_target,
+                        effective_source=identity_source)
+                    pages,assets=image_payload
+                    from images.ne_inserted_images import rewrite_archive
+                    bundle=rewrite_archive(
+                        native_stage,target,pages,assets,
+                        cancelled=cancelled,before_commit=before_commit,native=True)
+                    progress(100)
+                    return bundle
+                finally:
+                    try:os.unlink(native_stage)
+                    except FileNotFoundError:pass
             return save_native_paper(source,target,page_plan,hidden,added,thumbnail,
                 base_bundle=base_bundle,expected_bundle=expected_bundle,progress=progress,cancelled=cancelled,effective_target=effective_target,effective_source=identity_source)
 
@@ -497,7 +591,7 @@ def write_ntb(source,target,hidden,added,progress=lambda value:None,cancelled=la
                                          progress=progress,cancelled=cancelled,effective_target=effective_target)
     try:
         with ZipFile(source) as archive:
-            current_bundle=archive.read('noteBundle')
+            current_bundle=read_bundle(archive,expected_bundle)
             if expected_bundle is not None and current_bundle!=expected_bundle:
                 raise NativeWriteError('文件已被其他程序修改，请重新打开后再保存；当前编辑仍保留。')
             baseline=current_bundle if base_bundle is None else base_bundle
@@ -546,12 +640,43 @@ def write_ntb(source,target,hidden,added,progress=lambda value:None,cancelled=la
             new_title=effective_target.stem if identity_source.resolve()!=effective_target.resolve() else None
             bundle=build_bundle(baseline,hidden,added,new_title=new_title,native_image_lock_events=locks,
                                 native_image_deletions=native_image_deletions,native_image_layer_changes=native_image_layer_changes)
+            # Prepare final image embedding before creating any ZIP. Ordinary
+            # saves must not write and validate an intermediate full archive.
+            image_assets = {}
+            image_obsolete = set()
+            if image_payload is not None:
+                from images.ne_inserted_images import PREFIX, MAX_IMAGES, MAX_ASSET, _validate_page
+                import hashlib
+                pages, assets = image_payload
+                if sum(len(p['images']) for p in pages) > MAX_IMAGES:
+                    raise ValueError('插入图片超过上限')
+                for p in pages: _validate_page(p)
+                refs = {i['asset'] for p in pages for i in p['images']}
+                if refs != set(assets): raise ValueError('图片素材与清单不匹配')
+                for digest, blob in assets.items():
+                    check(0)
+                    if len(blob) > MAX_ASSET or hashlib.sha256(blob).hexdigest() != digest:
+                        raise ValueError('图片素材校验失败')
+                if refs:
+                    from images.ne_image_embed import embed_images
+                    bundle, image_assets = embed_images(bundle, pages, assets)
+                from images.ne_sticky import MANIFEST as STICKY_MANIFEST
+                from formats.ne_rich_native import MANIFEST as RICH_MANIFEST
+                image_obsolete = {n for n in archive.namelist() if n.startswith(PREFIX) or n in (STICKY_MANIFEST,'NotabilityEditor/rich-text.json')}
+                for name in set(image_assets) & set(archive.namelist()):
+                    # These generated manifests intentionally change whenever
+                    # text, style, geometry or connectors change. They are
+                    # replaced below, not treated as content assets.
+                    if name in (STICKY_MANIFEST,RICH_MANIFEST):continue
+                    if archive.read(name) != image_assets[name]:
+                        raise ValueError('原生图片素材哈希冲突')
+                    del image_assets[name]
             # Preserve all official assets and historical events on ordinary
             # Save / Save As. Pruning PDFs or orphan ZIP assets is destructive
             # and must ONLY run for an explicitly validated page-edit plan.
             # A filename change is never permission to rewrite the PDF tree.
             extra_assets={}
-            obsolete=set()
+            obsolete=set(image_obsolete)
             obsolete_indexes=set()
             with tempfile.TemporaryDirectory(prefix='ntb-pdfgc-',dir=target.parent) as pdf_work:
                 if page_plan is not None:
@@ -591,7 +716,7 @@ def write_ntb(source,target,hidden,added,progress=lambda value:None,cancelled=la
                             still_original={p['source'] for p in page_plan if p.get('source') is not None}
                             removed_original=bool(set(range(original_count)) - still_original)
                         if removed_original or extra_assets:
-                            obsolete=assets_to_remove_after_save(archive,bundle,new_assets=extra_assets,ignored_metadata=obsolete_indexes)
+                            obsolete.update(assets_to_remove_after_save(archive,bundle,new_assets={**extra_assets,**image_assets},ignored_metadata=obsolete_indexes|image_obsolete))
                             obsolete.update(obsolete_indexes)
                     except (NativeWriteError,CompactError) as exc:
                         raise NativeWriteError('页面物理清理失败，原文件未修改：'+str(exc)) from exc
@@ -603,6 +728,7 @@ def write_ntb(source,target,hidden,added,progress=lambda value:None,cancelled=la
                 fd,temporary=tempfile.mkstemp(prefix=target.name+'.',suffix='.tmp',dir=target.parent);os.close(fd)
                 total=sum(info.file_size for info in archive.infolist())+sum(p.stat().st_size for p in extra_assets.values())
                 copied=0
+                stage("archive_write")
                 with ZipFile(temporary,'w',allowZip64=True) as output:
                     output.comment=archive.comment
                     for info in archive.infolist():
@@ -611,7 +737,12 @@ def write_ntb(source,target,hidden,added,progress=lambda value:None,cancelled=la
                             copied+=info.file_size
                             continue
                         if info.filename=='noteBundle':
-                            output.writestr(copy.copy(info),bundle);copied+=info.file_size;continue
+                            # Dense bundles are CPU-bound at stronger DEFLATE
+                            # levels. Preserve lossless bytes with faster coding.
+                            level = 1 if len(bundle) >= 16 * 1024 * 1024 else 3
+                            from core.ne_parallel_zip import write_member
+                            split=len(bundle)-len(baseline) if bundle.endswith(baseline) else None
+                            write_member(output,info,bundle,level,cancelled,split_at=split);copied+=info.file_size;continue
                         if info.filename=='thumbnail.png' and thumbnail is not None:
                             output.writestr(copy.copy(info),thumbnail);copied+=info.file_size;continue
                         with archive.open(info) as src,output.open(copy.copy(info),'w',force_zip64=True) as dst:
@@ -620,6 +751,9 @@ def write_ntb(source,target,hidden,added,progress=lambda value:None,cancelled=la
                                 chunk=src.read(4*1024*1024)
                                 if not chunk:break
                                 dst.write(chunk);copied+=len(chunk)
+                    for name,blob in image_assets.items():
+                        from zipfile import ZIP_DEFLATED
+                        output.writestr(name,blob,compress_type=ZIP_DEFLATED,compresslevel=3)
                     for name,path in extra_assets.items():
                         from zipfile import ZIP_STORED
                         from hashlib import sha512
@@ -632,10 +766,11 @@ def write_ntb(source,target,hidden,added,progress=lambda value:None,cancelled=la
                                 digest.update(chunk);dst.write(chunk);copied+=len(chunk)
                         if digest.hexdigest()!=name[len('assets/'):-4]:
                             raise NativeWriteError('新 PDF 资源的 SHA-512 校验失败')
+                stage("final_validation")
                 with ZipFile(temporary) as output:
-                    expected=[item.filename for item in archive.infolist() if item.filename not in obsolete]+list(extra_assets)
+                    expected=[item.filename for item in archive.infolist() if item.filename not in obsolete]+list(image_assets)+list(extra_assets)
                     if output.namelist()!=expected:raise NativeWriteError('ZIP 成员不完整')
-                    if output.read('noteBundle')!=bundle:raise NativeWriteError('noteBundle 写入验证失败')
+                    if read_bundle(output,bundle)!=bundle:raise NativeWriteError('noteBundle 写入验证失败')
                     # build_bundle already read back the native title; byte equality
                     # above proves the same checked bundle reached this archive.
                     # A structural save may compact the bundle afterwards.
@@ -647,23 +782,30 @@ def write_ntb(source,target,hidden,added,progress=lambda value:None,cancelled=la
                         if info.filename in obsolete or info.filename in ('noteBundle','thumbnail.png'):continue
                         other=output.getinfo(info.filename)
                         if (info.CRC,info.file_size)!=(other.CRC,other.file_size):raise NativeWriteError('素材校验失败')
-                    if obsolete or extra_assets:
+                    if (obsolete - image_obsolete) or extra_assets:
                         from core.ne_compact import _validate_staged_ntb
                         from formats.ne_pagewrite import validate_page_structure
                         expected_count=(len(page_plan) if page_plan is not None
                                         else len(validate_page_structure(bundle)[3]))
                         if not _validate_staged_ntb(temporary,expected_count):
                             raise NativeWriteError('物理删除后页面或资源映射校验失败，已停止保存')
-                    if output.testzip() is not None:
-                        raise NativeWriteError('ZIP CRC 校验失败，已停止保存')
+                    # read('noteBundle') above already verified its CRC and
+                    # exact bytes. Verify every other member once, rather
+                    # than decompressing the largest member twice.
+                    for checked_info in output.infolist():
+                        if checked_info.filename=='noteBundle':continue
+                        with output.open(checked_info) as checked_member:
+                            while checked_member.read(4*1024*1024):check(97)
         # The ZIPs must be closed before replacement, especially on Windows.
         with open(temporary,'r+b') as staged:
             staged.flush();os.fsync(staged.fileno())
         check(99)
         with ZipFile(source) as current:
-            if current.read('noteBundle')!=current_bundle:
+            if read_bundle(current,current_bundle)!=current_bundle:
                 raise NativeWriteError('保存期间文件被其他程序修改，已停止替换；当前编辑仍保留。')
         if cancelled():raise LoadCancelled()
+        stage("conflict_check_and_commit")
+        before_commit()
         replace_with_retry(temporary,target);temporary=None
         progress(100)
         return bundle

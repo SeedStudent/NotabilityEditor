@@ -1,20 +1,23 @@
 """Cancellable background NTB imports; library indexing stays on the UI thread."""
+from infrastructure.ne_diagnostics import operation as diagnostic_operation
 import os
 import stat
 import threading
 from pathlib import Path
 
+from infrastructure.ne_diagnostic_thread import DiagnosticQThread
 from PyQt6.QtCore import QThread, pyqtSignal
 from formats.ne_loader import prepare_note, LoadCancelled
 from .library import copy_note, import_category_directory, identity, ImportCancelled
 from .hierarchy import import_category_path
 
 
-def ntb_sources(paths):
+def ntb_sources(paths, *, include_note=False):
     result, seen = [], set()
+    suffixes=('.ntb','.note') if include_note else ('.ntb',)
     for path in paths:
         path = Path(path)
-        if not path.is_dir() and (path.suffix.lower() != '.ntb' or not path.is_file()):
+        if not path.is_dir() and (path.suffix.lower() not in suffixes or not path.is_file()):
             continue
         key = identity(path)
         if key not in seen:
@@ -23,11 +26,11 @@ def ntb_sources(paths):
     return tuple(result)
 
 
-class BatchImportWorker(QThread):
+class BatchImportWorker(DiagnosticQThread):
     progress = pyqtSignal(int, str)
     ready = pyqtSignal(str, str, object)
 
-    def __init__(self, paths, parent=None, *, category_paths=None):
+    def __init__(self, paths, parent=None, *, category_paths=None, include_note=False):
         super().__init__(parent)
         self.paths = tuple(paths)
         self.stop = threading.Event()
@@ -36,6 +39,7 @@ class BatchImportWorker(QThread):
         self.total = 0
         self.scanned = False
         self.category_paths = category_paths or {}
+        self.suffixes=('.ntb','.note') if include_note else ('.ntb',)
 
     def category_path(self, parts):
         parts = import_category_path(parts)
@@ -81,17 +85,18 @@ class BatchImportWorker(QThread):
                                 if not (getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
                                     child = self.category_path(category + (entry.name,)) if directory == source else category
                                     folders.append((path, child))
-                            elif stat.S_ISREG(info.st_mode) and path.suffix.lower() == '.ntb':
+                            elif stat.S_ISREG(info.st_mode) and path.suffix.lower() in self.suffixes:
                                 found += 1;add(path, category)
                         except (OSError, ValueError) as exc:
                             self.failures.append((entry.path, str(exc)))
                     pending.extend(reversed(folders))
-                if not found:self.failures.append((str(source), '文件夹内未找到可导入的 NTB 笔记。'))
+                if not found:self.failures.append((str(source), '文件夹内未找到可导入的笔记。'))
             except (OSError, ValueError) as exc:
                 self.failures.append((str(source), str(exc)))
         self.scanned = True
         return items
 
+    @diagnostic_operation('batch_import')
     def run(self):
         try:
             items = self.scan()

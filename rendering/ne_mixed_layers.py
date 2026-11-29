@@ -1,6 +1,8 @@
 """One native z-order for pictures, text blocks and ink, shared by screen/PDF."""
 from dataclasses import replace
 from collections import OrderedDict
+import json
+from PyQt6.QtCore import QRectF
 from zipfile import ZipFile
 from lxml import etree
 from PyQt6.QtCore import QRectF,Qt
@@ -27,10 +29,18 @@ def collect_layers(ink,native_text,local_ink,note_height,cancelled=lambda:False)
         # Register exact Bezier bounds and layers now; flatten into editable
         # polylines only when that page is edited or a gesture needs it.
         offset=0 if local_ink else page*note_height
-        for raw,(element,path) in zip(ink[page],svg_paths(ink[page],0 if local_ink else page,note_height)):
-            # Control points retain conservative cross-page bounds without a
-            # second XML/token parse. Layer selection still uses exact bounds.
-            control=path.controlPointRect()
+        for raw in ink[page]:
+            element=etree.fromstring(raw)
+            prepared=element.get('data-prepared-bounds')
+            if prepared:
+                control_values, exact_values=json.loads(prepared)
+                control=QRectF(control_values[0],control_values[1],
+                               control_values[2]-control_values[0],control_values[3]-control_values[1])
+                box=QRectF(exact_values[0],exact_values[1],
+                           exact_values[2]-exact_values[0],exact_values[3]-exact_values[1])
+            else:
+                _,path=next(svg_paths((raw,),0 if local_ink else page,note_height))
+                control=path.controlPointRect();box=path.boundingRect()
             path_bounds[raw]=(control.top()+offset,control.bottom()+offset)
             margin=max(2.,float(element.get('stroke-width',2))*2)
             render_bounds[raw]=(control.left()-margin,control.top()+offset-margin,
@@ -39,7 +49,6 @@ def collect_layers(ink,native_text,local_ink,note_height,cancelled=lambda:False)
             if event_id is None:continue
             ident=int(event_id)
             z_indexes[ident]=int(element.get('data-z-index',0))
-            box=path.boundingRect()
             rect=(box.left(),box.top(),box.right(),box.bottom())
             current=bounds.get(ident)
             bounds[ident]=(rect if current is None else

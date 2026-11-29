@@ -16,6 +16,7 @@ class Buffer:
         self.data = data
         self.size = len(data)
         self._tables = {} if type(data) is bytes else None
+        self._layouts = {} if type(data) is bytes else None
 
     def valid(self, pos, size=1):
         return 0 <= pos and pos + size <= self.size
@@ -34,15 +35,17 @@ class Buffer:
 
 
 class Table:
-    def __init__(self, buf, offset, schema=None):
+    def __init__(self, buf, offset, schema=None, layout=None):
         self.buf, self.offset = buf, offset
         self.schema = schema
         self.vtable = offset - buf.i32(offset)
-        self.vsize, self.osize = buf.u16(self.vtable), buf.u16(self.vtable + 2)
+        self.vsize, self.osize = (layout[:2] if layout is not None else
+                                (buf.u16(self.vtable), buf.u16(self.vtable + 2)))
         self.slots = (self.vsize - 4) // 2
         # Cache only immutable input. Mutable buffers remain live for repair tools.
         self._fields = (tuple(offset + rel if rel else 0 for rel in
-                              struct.unpack_from('<' + 'H'*self.slots, buf.data, self.vtable+4))
+                              (layout[2] if layout is not None else
+                               struct.unpack_from('<' + 'H'*self.slots, buf.data, self.vtable+4)))
                         if isinstance(buf.data, bytes) else None)
 
     def field(self, slot):
@@ -70,7 +73,32 @@ def table_at(buf, offset, schema=None):
             return None
         if schema is None and buf.valid(0, 4) and offset == buf.u32(0):
             schema = 'bundle'
-        t = Table(buf, offset, schema)
+        # Vtable layouts are usually identical for hundreds of thousands of
+        # events. Reuse their checked relative offsets, while still checking
+        # every object's absolute extent. Never cache mutable repair buffers.
+        layout = None
+        if buf._layouts is not None:
+            layout_key=(schema,buf.data[vt:vt+vs])
+            layout=buf._layouts.get(layout_key)
+            if layout is None:
+                slots=(vs-4)//2
+                if not 0 < slots <= 40:return None
+                relatives=struct.unpack_from('<'+'H'*slots,buf.data,vt+4)
+                extent=os
+                inline={'op':{0:8},'asset':{0:64},'persisted':{0:64}}
+                for slot,width in inline.get(schema,{}).items():
+                    rel=relatives[slot] if slot<slots else 0
+                    if rel:
+                        if not 4<=rel<=os:return None
+                        extent=max(extent,rel+width)
+                if any(rel and not 4<=rel<extent for rel in relatives):return None
+                layout=(vs,extent,relatives)
+                if len(buf._layouts)<4096:buf._layouts[layout_key]=layout
+            if not buf.valid(offset,layout[1]):return None
+        t = Table(buf, offset, schema, layout)
+        if layout is not None:
+            if cache is not None and len(cache)<65536:cache[key]=t
+            return t
         if not 0 < t.slots <= 40:
             return None
         # The official JS exporter writes these structs before startObject;
@@ -102,7 +130,10 @@ def table_vector(buf, table, slot):
     if not buf.valid(vector, 4):
         return []
     count = buf.u32(vector)
-    if count > 200_000 or not buf.valid(vector + 4, count * 4):
+    # Dense 300-page notes exceed the old 200k event cap. Keep a finite
+    # allocation bound and validate the entire vector before constructing tables.
+    limit = 1_000_000 if table.schema == 'bundle' and slot == 6 else 200_000
+    if count > limit or not buf.valid(vector + 4, count * 4):
         return []
     result = []
     for index in range(count):
@@ -205,26 +236,27 @@ def hidden_stroke_event_ids(events, buf):
                 # Each entry is an 8-byte reference record; its second u32 is
                 # the operation ID. The first word is reserved/zero here.
                 target_id = buf.u32(vector + 4 + index * 8 + 4)
-                if events_by_id.get(target_id) in (15,18):
+                if events_by_id.get(target_id) in (15,18,22,32):
                     visible_by_id[target_id] = visible
     return {event_id for event_id, visible in visible_by_id.items() if not visible}
 
 
 def hidden_image_event_ids(events, buf):
-    """Read the final image-visibility state of official type-25 events.
+    """Read final type-25 visibility for images, shapes, ink and connectors.
 
     The provided official image note (模考真题2010英语二(1).ntb) has
     type-22 image ID 3 followed by type-25 hide/show/hide, referencing the
     image in slot 0/1 via (actor=0, event ID). Replay in event order; do
     not apply these slots to page backgrounds or unrelated event types.
     """
-    image_ids=set()
+    deletable_ids=set()
     for _,event in events:
         kind=event.field(4)
         ref=event.field(0)
-        if kind and buf.valid(kind,1) and buf.data[kind]==22 and ref and buf.valid(ref,8):
+        if (kind and buf.valid(kind,1) and buf.data[kind] in (15,18,22,32)
+                and ref and buf.valid(ref,8)):
             if buf.u32(ref)==0:
-                image_ids.add(buf.u32(ref+4))
+                deletable_ids.add(buf.u32(ref+4))
     visible={}
     for _,event in events:
         kind=event.field(4)
@@ -243,7 +275,7 @@ def hidden_image_event_ids(events, buf):
                 off=vector+4+8*i
                 actor=buf.u32(off)
                 target=buf.u32(off+4)
-                if actor==0 and target in image_ids:
+                if actor==0 and target in deletable_ids:
                     visible[target]=is_visible
     return {ident for ident,enabled in visible.items() if not enabled}
 
@@ -568,10 +600,11 @@ def walk_tables(buf):
     return found
 
 
-def make_svg(path, has_pdf_background=False, progress=None):
+def make_svg(path, has_pdf_background=False, progress=None, *, bundle=None, lazy_result=None):
     try:
-        with ZipFile(path) as archive:
-            bundle = archive.read('noteBundle')
+        if bundle is None:
+            with ZipFile(path) as archive:
+                bundle = archive.read('noteBundle')
     except (BadZipFile, KeyError, OSError) as exc:
         raise NTBError('Not a valid NTB bundle (noteBundle is missing)') from exc
     buf = Buffer(bundle)
@@ -581,6 +614,8 @@ def make_svg(path, has_pdf_background=False, progress=None):
     if not root:
         raise NTBError('Invalid noteBundle root')
     events = table_vector(buf, root, 6)
+    kinds={buf.data[e.field(4)] for _,e in events if e.field(4) and buf.valid(e.field(4),1)}
+    simple_kinds=kinds <= {1,3,7,15}
     # Newer schema-20 can ALSO group an entire imported PDF into a single
     # type-3 event. Use the actual page-event relationship, not the version
     # number, to decide whether each page has its own event ID.
@@ -630,17 +665,17 @@ def make_svg(path, has_pdf_background=False, progress=None):
         layout=paper_layout['records']
         grouped_count=len(layout)
         grouped_paper=True
-    hidden_ids = hidden_stroke_event_ids(events, buf)
-    moves = stroke_position_overrides(events, buf)
+    hidden_ids = (set() if 25 not in kinds else hidden_stroke_event_ids(events, buf))
+    moves = {} if simple_kinds else stroke_position_overrides(events, buf)
     # Current bundles have an explicit event vector. Avoid scanning every byte
     # and mistaking unrelated nested objects for legacy strokes.
     tables = [] if events else walk_tables(buf)
-    layer_states = native_image_event_state(events,buf)
-    images = image_records(events, buf, path,
+    layer_states = {} if simple_kinds else native_image_event_state(events,buf)
+    images = [] if simple_kinds else image_records(events, buf, path,
                            grouped_page_indices if grouped_pdf or paper_layout else page_indices,
                            layer_states=layer_states)
     from formats.ne_native_text import text_records
-    native_text = text_records(events, buf, grouped_page_indices if paper_layout else page_indices,
+    native_text = [] if simple_kinds else text_records(events, buf, grouped_page_indices if paper_layout else page_indices,
                                layer_states=layer_states)
     declared_pages = (1 if paper_onepage else
                       (grouped_count if grouped_paper else (len(layout) or grouped_count)))
@@ -668,100 +703,166 @@ def make_svg(path, has_pdf_background=False, progress=None):
                              if record.get('pdf') is not None),None)
         if first_pdf_page and 'width' in first_pdf_page and 'height' in first_pdf_page:
             page_width, page_height=first_pdf_page['width'],first_pdf_page['height']
-    modern = []
-    for event_index, (off, event) in enumerate(events):
-        if progress and event_index % 128 == 0:
-            progress(event_index, len(events))
-        type_pos, payload_pos = event.field(4), event.field(5)
-        if not type_pos or not payload_pos or not buf.valid(type_pos, 1) or buf.data[type_pos] != 15:
-            continue
-        sequence = event.field(0)
-        event_id = buf.u32(sequence + 4) if sequence and buf.valid(sequence + 4, 4) else None
-        if event_id in hidden_ids:
-            continue
-        payload = payload_pos + buf.u32(payload_pos)
-        pt, scale_pos, encoded_pos = table_at(buf, payload), None, None
-        if not pt:
-            continue
-        origin_pos, scale_pos, encoded_pos = pt.field(1), pt.field(3), pt.field(9)
-        is_outline=False
-        custom=pt.field(10)
-        if custom and buf.valid(custom,4):
-            custom_vector=custom+buf.u32(custom)
-            if buf.valid(custom_vector,4) and buf.u32(custom_vector)>0:
-                encoded_pos=custom;is_outline=True
-        width_pos, color_pos = pt.field(8), pt.field(7)
-        if not origin_pos or not encoded_pos or not buf.valid(origin_pos, 8):
-            continue
-        x, y = struct.unpack_from('<2f', buf.data, origin_pos)
-        if event_id in moves:
-            x, y = moves[event_id][1]
-        sx, sy = struct.unpack_from('<2f', buf.data, scale_pos) if scale_pos and buf.valid(scale_pos, 8) else (1.0, 1.0)
-        vec = encoded_pos + buf.u32(encoded_pos)
-        if not buf.valid(vec, 4):
-            continue
-        n = buf.u32(vec)
-        if n > 2_000_000 or not buf.valid(vec + 4, n):
-            continue
-        encoded = buf.data[vec + 4:vec + 4 + n]
-        # Event coordinates already include the page origin, including blanks.
-        decoded = decode_modern_ink(encoded, x, y, sx, sy)
-        if not decoded:
-            continue
-        rgba = tuple(buf.data[color_pos:color_pos+4]) if color_pos and buf.valid(color_pos, 4) else (0, 0, 0, 255)
-        width = buf.f32(width_pos) if width_pos and buf.valid(width_pos, 4) else 1.0
-        tool_pos = pt.field(4)
-        tool = buf.data[tool_pos] if tool_pos and buf.valid(tool_pos, 1) else 0
-        tool_name = 'tape' if tool == 3 else 'highlighter' if tool == 2 else 'pen'
-        tape_pattern = buf.data[pt.field(6)] if pt.field(6) else 3
-        # Current event-based NTB stores the page index in the third uint32
-        # of payload slot 0. The trailing-byte encoding belongs to a different
-        # NTB layout and silently stacks current-format pages when used here.
-        page_field = pt.field(0)
-        if grouped_pdf or paper_layout:
-            raw_group=buf.u32(page_field+4) if page_field and buf.valid(page_field+4,4) else 0
-            raw_index=buf.u32(page_field+8) if page_field and buf.valid(page_field+8,4) else 0
-            page=grouped_page_indices.get((raw_group,raw_index))
-        elif page_layout_16_12:
-            raw_page = buf.u32(page_field + 4) if page_field and buf.valid(page_field + 4, 4) else 1
-            page = page_indices.get(raw_page)
-        else:
-            page = buf.u32(page_field + 8) if page_field and buf.valid(page_field + 8, 4) else 0
-        if event_id in moves:
-            page_ref = moves[event_id][0]
-            page=(grouped_page_indices.get((page_ref[1],page_ref[2]))
-                  if grouped_pdf or paper_layout else
-                  page_indices.get(page_ref[1])
-                  if page_layout_16_12 else page_ref[2])
-        rotation_pos = pt.field(2)
-        rotation = buf.f32(rotation_pos) if rotation_pos and buf.valid(rotation_pos, 4) else 0.0
-        if page is None or page > 100_000 or not all(math.isfinite(v) for v in (x, y, sx, sy, width, rotation)):
-            continue
-        outline_components=[]
-        for commands, pts in decoded:
-            d = f'M {pts[0][0]:.3f} {pts[0][1] + page*page_height:.3f} '
-            for cmd, values in commands:
-                if cmd == 0:
-                    c1, c2, end = values
-                    d += f'C {c1[0]:.3f} {c1[1]+page*page_height:.3f} {c2[0]:.3f} {c2[1]+page*page_height:.3f} {end[0]:.3f} {end[1]+page*page_height:.3f} '
-                elif cmd == 3:
-                    d += f'M {values[0][0]:.3f} {values[0][1]+page*page_height:.3f} '
-            if all(math.dist(pts[0],point)<1e-8 for point in pts) and all(math.dist(pts[0],point)<1e-8 for _,values in commands for point in values):
-                # QtSvg drops zero-length paths; a subpixel segment preserves dots.
-                d += f'L {pts[0][0]+.001:.3f} {pts[0][1]+page*page_height:.3f} '
-            if is_outline:outline_components.append(d+'Z ')
+    def decode_events(selected_events):
+        modern = []
+        from PyQt6.QtGui import QPainterPath
+        prepared_bounds = {}
+        for event_index, (off, event) in enumerate(selected_events):
+            if lazy_result is None and progress and event_index % 128 == 0:
+                progress(event_index, len(events))
+            type_pos, payload_pos = event.field(4), event.field(5)
+            if not type_pos or not payload_pos or not buf.valid(type_pos, 1) or buf.data[type_pos] != 15:
+                continue
+            sequence = event.field(0)
+            event_id = buf.u32(sequence + 4) if sequence and buf.valid(sequence + 4, 4) else None
+            if event_id in hidden_ids:
+                continue
+            payload = payload_pos + buf.u32(payload_pos)
+            pt, scale_pos, encoded_pos = table_at(buf, payload), None, None
+            if not pt:
+                continue
+            origin_pos, scale_pos, encoded_pos = pt.field(1), pt.field(3), pt.field(9)
+            is_outline=False
+            custom=pt.field(10)
+            if custom and buf.valid(custom,4):
+                custom_vector=custom+buf.u32(custom)
+                if buf.valid(custom_vector,4) and buf.u32(custom_vector)>0:
+                    encoded_pos=custom;is_outline=True
+            width_pos, color_pos = pt.field(8), pt.field(7)
+            if not origin_pos or not encoded_pos or not buf.valid(origin_pos, 8):
+                continue
+            x, y = struct.unpack_from('<2f', buf.data, origin_pos)
+            if event_id in moves:
+                x, y = moves[event_id][1]
+            sx, sy = struct.unpack_from('<2f', buf.data, scale_pos) if scale_pos and buf.valid(scale_pos, 8) else (1.0, 1.0)
+            vec = encoded_pos + buf.u32(encoded_pos)
+            if not buf.valid(vec, 4):
+                continue
+            n = buf.u32(vec)
+            if n > 2_000_000 or not buf.valid(vec + 4, n):
+                continue
+            encoded = buf.data[vec + 4:vec + 4 + n]
+            # Event coordinates already include the page origin, including blanks.
+            decoded = decode_modern_ink(encoded, x, y, sx, sy)
+            if not decoded:
+                continue
+            rgba = tuple(buf.data[color_pos:color_pos+4]) if color_pos and buf.valid(color_pos, 4) else (0, 0, 0, 255)
+            width = buf.f32(width_pos) if width_pos and buf.valid(width_pos, 4) else 1.0
+            tool_pos = pt.field(4)
+            tool = buf.data[tool_pos] if tool_pos and buf.valid(tool_pos, 1) else 0
+            tool_name = 'tape' if tool == 3 else 'highlighter' if tool == 2 else 'pen'
+            tape_pattern = buf.data[pt.field(6)] if pt.field(6) else 3
+            # Current event-based NTB stores the page index in the third uint32
+            # of payload slot 0. The trailing-byte encoding belongs to a different
+            # NTB layout and silently stacks current-format pages when used here.
+            page_field = pt.field(0)
+            if grouped_pdf or paper_layout:
+                raw_group=buf.u32(page_field+4) if page_field and buf.valid(page_field+4,4) else 0
+                raw_index=buf.u32(page_field+8) if page_field and buf.valid(page_field+8,4) else 0
+                page=grouped_page_indices.get((raw_group,raw_index))
+            elif page_layout_16_12:
+                raw_page = buf.u32(page_field + 4) if page_field and buf.valid(page_field + 4, 4) else 1
+                page = page_indices.get(raw_page)
             else:
-                modern.append((page, d, max(0.001, width * (abs(sx)+abs(sy))/2),
-                               rgba, event_id, tool_name,False,tape_pattern))
-        if outline_components:
-            modern.append((page,''.join(outline_components),max(0.001,width*(abs(sx)+abs(sy))/2),
-                           rgba,event_id,tool_name,True,tape_pattern))
-
+                page = buf.u32(page_field + 8) if page_field and buf.valid(page_field + 8, 4) else 0
+            if event_id in moves:
+                page_ref = moves[event_id][0]
+                page=(grouped_page_indices.get((page_ref[1],page_ref[2]))
+                      if grouped_pdf or paper_layout else
+                      page_indices.get(page_ref[1])
+                      if page_layout_16_12 else page_ref[2])
+            rotation_pos = pt.field(2)
+            rotation = buf.f32(rotation_pos) if rotation_pos and buf.valid(rotation_pos, 4) else 0.0
+            if page is None or page > 100_000 or not all(math.isfinite(v) for v in (x, y, sx, sy, width, rotation)):
+                continue
+            outline_components=[]
+            combined_path=QPainterPath()
+            for commands, pts in decoded:
+                geometry=QPainterPath()
+                geometry.moveTo(*pts[0])
+                for command, values in commands:
+                    if command == 0:
+                        geometry.cubicTo(*(v for point in values for v in point))
+                    elif command == 3:
+                        geometry.moveTo(*values[0])
+                if is_outline:
+                    geometry.closeSubpath()
+                    combined_path.addPath(geometry)
+                d = f'M {pts[0][0]:.3f} {pts[0][1] + page*page_height:.3f} '
+                for cmd, values in commands:
+                    if cmd == 0:
+                        c1, c2, end = values
+                        d += f'C {c1[0]:.3f} {c1[1]+page*page_height:.3f} {c2[0]:.3f} {c2[1]+page*page_height:.3f} {end[0]:.3f} {end[1]+page*page_height:.3f} '
+                    elif cmd == 3:
+                        d += f'M {values[0][0]:.3f} {values[0][1]+page*page_height:.3f} '
+                if all(math.dist(pts[0],point)<1e-8 for point in pts) and all(math.dist(pts[0],point)<1e-8 for _,values in commands for point in values):
+                    # QtSvg drops zero-length paths; a subpixel segment preserves dots.
+                    d += f'L {pts[0][0]+.001:.3f} {pts[0][1]+page*page_height:.3f} '
+                if is_outline:outline_components.append(d+'Z ')
+                else:
+                    control=geometry.controlPointRect();exact=geometry.boundingRect()
+                    prepared_bounds[d]=(tuple((control.left(),control.top(),control.right(),control.bottom())),
+                                        tuple((exact.left(),exact.top(),exact.right(),exact.bottom())))
+                    modern.append((page, d, max(0.001, width * (abs(sx)+abs(sy))/2),
+                                   rgba, event_id, tool_name,False,tape_pattern))
+            if outline_components:
+                control=combined_path.controlPointRect();exact=combined_path.boundingRect()
+                prepared_bounds[''.join(outline_components)]=((control.left(),control.top(),control.right(),control.bottom()),
+                                                            (exact.left(),exact.top(),exact.right(),exact.bottom()))
+                modern.append((page,''.join(outline_components),max(0.001,width*(abs(sx)+abs(sy))/2),
+                               rgba,event_id,tool_name,True,tape_pattern))
+    
+        return modern, prepared_bounds
+    def append_paths(container, strokes, prepared_bounds):
+        for page, d, width, color, *identity in strokes:
+            path_el = etree.SubElement(container, '{http://www.w3.org/2000/svg}path', d=d, fill='none',
+                                       stroke=f'rgb({color[0]},{color[1]},{color[2]})',
+                                       attrib={'data-page': str(page), 'stroke-width': f'{width:.3f}', 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'stroke-opacity': f'{color[3]/255:.3f}'})
+            if d in prepared_bounds:
+                path_el.set('data-prepared-bounds',json.dumps(prepared_bounds[d],separators=(',',':')))
+            if len(identity)>2 and identity[2]:
+                path_el.set('fill',f'rgb({color[0]},{color[1]},{color[2]})')
+                path_el.set('stroke','none');path_el.set('fill-rule','evenodd')
+                path_el.set('fill-opacity',f'{color[3]/255:.3f}');path_el.set('data-ink-outline','1')
+            if len(identity) > 1 and identity[1] in ('highlighter', 'tape'):
+                path_el.set('data-tool', identity[1])
+                if identity[1]=='tape':
+                    path_el.set('data-tape-pattern',str(identity[3] if len(identity)>3 else 3))
+            # Preserve imported Beziers. Tool smoothing only applies to newly
+            # captured input; a second pass changes native corners and endpoints.
+            path_el.set('data-render-smoothed','1')
+            if len(identity)>1 and identity[1]=='tape' and not (len(identity)>2 and identity[2]):
+                from editing.ne_edits import svg_paths
+                from editing.ne_eraser import tape_outline
+                from PyQt6.QtGui import QTransform
+                _,centerline=next(svg_paths((etree.tostring(path_el),),0,page_height))
+                outline=tape_outline(centerline,width)
+                polygons=outline.toFillPolygons(QTransform.fromScale(8.,8.))
+                path_el.attrib.pop('data-prepared-bounds',None)
+                path_el.set('d',' '.join('M '+' L '.join(f'{p.x()/8:.4f} {p.y()/8:.4f}' for p in polygon)+' Z' for polygon in polygons))
+                path_el.set('fill',path_el.get('stroke'));path_el.set('stroke','none')
+                path_el.set('fill-opacity',path_el.get('stroke-opacity','1'))
+                path_el.set('fill-rule','evenodd');path_el.set('data-ink-outline','1')
+            if identity and identity[0] is not None:
+                path_el.set('data-event-id', str(identity[0]))
+                path_el.set('data-z-index',str(layer_states.get(identity[0],{}).get('z_index',0)))
+    lazy_index = None
+    if lazy_result is not None and len(events)>4096:
+        from rendering.ne_native_index import index_simple_ink
+        lazy_index = index_simple_ink(buf, events, hidden_ids, moves, page_indices,
+            grouped_page_indices, grouped_pdf or bool(paper_layout), page_layout_16_12,
+            page_height, layer_states, progress)
+    if lazy_index is None:
+        if simple_kinds:
+            layer_states = native_image_event_state(events, buf)
+        modern, prepared_bounds = decode_events(events)
+    else:
+        modern, prepared_bounds = [], {}
     from formats.ne_native_shapes import shape_strokes
     shape_indices=(grouped_page_indices if grouped_pdf or paper_layout else
                    page_indices if page_layout_16_12 else
                    {(record['id'],i):i for i,record in enumerate(layout)})
-    modern.extend(shape_strokes(events,buf,shape_indices,page_height))
+    if 18 in kinds:modern.extend(shape_strokes(events,buf,shape_indices,page_height))
     if modern:
         strokes = modern
     for off, table in tables:
@@ -812,7 +913,8 @@ def make_svg(path, has_pdf_background=False, progress=None):
         strokes.append((page, d, width, (argb >> 16 & 255, argb >> 8 & 255, argb & 255, argb >> 24 & 255)))
     if not strokes and not images and not has_pdf_background and not declared_pages:
         raise NTBError('未找到可显示的笔迹、图片或页面')
-    pages = sorted({s[0] for s in strokes} | {i['page'] for i in images} | {max(0, declared_pages - 1)})
+    indexed_pages=set(lazy_index[0]) if lazy_index is not None else set()
+    pages = sorted({s[0] for s in strokes} | indexed_pages | {i['page'] for i in images} | {max(0, declared_pages - 1)})
     # Keep sparse page indices in document coordinates so handwriting stays on its page.
     max_page = max(pages)
     height = page_height * (max_page + 1)
@@ -821,6 +923,7 @@ def make_svg(path, has_pdf_background=False, progress=None):
                         viewBox=f'0 0 {page_width:.2f} {height:.2f}')
     svg.set('data-page-height', repr(page_height))
     svg.set('data-page-count', str(max_page + 1))
+    svg.set('data-native-stroke-count',str(sum(bool(e.field(4)) and buf.data[e.field(4)]==15 for _,e in events)))
     # Native lined paper has no embedded PDF asset. Carry its presentation
     # hint into the GUI background layer, which is rendered behind ink.
     if not has_pdf_background:
@@ -853,35 +956,17 @@ def make_svg(path, has_pdf_background=False, progress=None):
             attrib={'font-size': '11', 'font-family': 'sans-serif'},
         )
         label.text = f'Page {page + 1}'
-    for page, d, width, color, *identity in strokes:
-        path_el = etree.SubElement(svg, '{http://www.w3.org/2000/svg}path', d=d, fill='none',
-                                   stroke=f'rgb({color[0]},{color[1]},{color[2]})',
-                                   attrib={'data-page': str(page), 'stroke-width': f'{width:.3f}', 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'stroke-opacity': f'{color[3]/255:.3f}'})
-        if len(identity)>2 and identity[2]:
-            path_el.set('fill',f'rgb({color[0]},{color[1]},{color[2]})')
-            path_el.set('stroke','none');path_el.set('fill-rule','evenodd')
-            path_el.set('fill-opacity',f'{color[3]/255:.3f}');path_el.set('data-ink-outline','1')
-        if len(identity) > 1 and identity[1] in ('highlighter', 'tape'):
-            path_el.set('data-tool', identity[1])
-            if identity[1]=='tape':
-                path_el.set('data-tape-pattern',str(identity[3] if len(identity)>3 else 3))
-        # Preserve imported Beziers. Tool smoothing only applies to newly
-        # captured input; a second pass changes native corners and endpoints.
-        path_el.set('data-render-smoothed','1')
-        if len(identity)>1 and identity[1]=='tape' and not (len(identity)>2 and identity[2]):
-            from editing.ne_edits import svg_paths
-            from editing.ne_eraser import tape_outline
-            from PyQt6.QtGui import QTransform
-            _,centerline=next(svg_paths((etree.tostring(path_el),),0,page_height))
-            outline=tape_outline(centerline,width)
-            polygons=outline.toFillPolygons(QTransform.fromScale(8.,8.))
-            path_el.set('d',' '.join('M '+' L '.join(f'{p.x()/8:.4f} {p.y()/8:.4f}' for p in polygon)+' Z' for polygon in polygons))
-            path_el.set('fill',path_el.get('stroke'));path_el.set('stroke','none')
-            path_el.set('fill-opacity',path_el.get('stroke-opacity','1'))
-            path_el.set('fill-rule','evenodd');path_el.set('data-ink-outline','1')
-        if identity and identity[0] is not None:
-            path_el.set('data-event-id', str(identity[0]))
-            path_el.set('data-z-index',str(layer_states.get(identity[0],{}).get('z_index',0)))
+    append_paths(svg, strokes, prepared_bounds)
+    if lazy_index is not None:
+        from rendering.ne_lazy_ink import LazyInk, LazySpill
+        records,layers,owners=lazy_index
+        def render_page(selected):
+            decoded,bounds=decode_events(selected)
+            container=etree.Element('svg')
+            append_paths(container,decoded,bounds)
+            return [etree.tostring(el) for el in container]
+        lazy_ink=LazyInk(records,render_page,page_height)
+        lazy_result.update(ink=lazy_ink,layers=layers,spill=LazySpill(lazy_ink,owners))
     return svg, page_width, height
 
 
@@ -901,13 +986,9 @@ def decode_modern_ink(data, ox, oy, sx, sy):
         attributes=6 if command<4 else 0
         if not ncoords or cursor+ncoords*scalar+attributes>len(data):
             return []
-        vals = []
-        for i in range(ncoords):
-            part = data[cursor+i*scalar:cursor+(i+1)*scalar]
-            value = struct.unpack('<e' if precision == 0 else '<f', part)[0]
-            if not math.isfinite(value):
-                return []
-            vals.append(value)
+        vals = struct.unpack_from('<' + str(ncoords) + ('e' if precision == 0 else 'f'), data, cursor)
+        if not all(map(math.isfinite, vals)):
+            return []
         coords = [(ox + vals[i]*sx, oy + vals[i+1]*sy) for i in range(0, ncoords, 2)]
         if command in (3,7):
             if points:
@@ -974,7 +1055,7 @@ def _compact_native_paper_type(events, buf, *, paper_size):
     """
     kinds = [buf.data[e.field(4)] for _, e in events
              if e.field(4) and buf.valid(e.field(4), 1)]
-    if kinds[:4] != [1, 3, 1, 1] or any(k not in (1, 3, 15, 17, 18, 22, 23, 24, 25)
+    if kinds[:4] != [1, 3, 1, 1] or any(k not in (1, 3, 15, 17, 18, 22, 23, 24, 25, 32)
                                             for k in kinds[4:]):
         return None
     # Checked lock/z-order edits do not change the paper family. Reject
@@ -1213,7 +1294,7 @@ def native_paper_range_signature(events, buf, root_version=None):
     # without legacy SetPageBackground/ModifyPage events. Only the page model
     # is recognized here; native_paper_info separately checks the full schema.
     if (template and template.get('kind')=='blank' and dimensions
-            and kinds.count(3)==1 and all(k in (1,3,15,18,22,23,24,25) for k in kinds)):
+            and kinds.count(3)==1 and all(k in (1,3,15,18,22,23,24,25,32) for k in kinds)):
         return group,count
     if kinds.count(3)!=1 or kinds.count(8)!=1 or kinds.count(14)!=1:
         return None

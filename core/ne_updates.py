@@ -1,4 +1,4 @@
-"""GitHub release metadata and the application's shared version ordering."""
+"""Official GitHub/Gitee releases with shared version ordering."""
 from dataclasses import dataclass, replace
 import json
 from urllib.parse import quote, unquote, urlsplit, parse_qs
@@ -8,8 +8,13 @@ from core.ne_version import version_key
 
 REPOSITORY = 'SeedStudent/NotabilityEditor'
 RELEASES_URL = f'https://github.com/{REPOSITORY}/releases'
+ISSUES_URL = f'https://github.com/{REPOSITORY}/issues'
 API_URL = f'https://api.github.com/repos/{REPOSITORY}/releases'
 FEED_URL = RELEASES_URL + '.atom'
+GITEE_REPOSITORY = 'archer2263/NotabilityEditor'
+GITEE_RELEASES_URL = f'https://gitee.com/{GITEE_REPOSITORY}/releases'
+GITEE_ISSUES_URL = f'https://gitee.com/{GITEE_REPOSITORY}/issues'
+GITEE_API_URL = f'https://gitee.com/api/v5/repos/{GITEE_REPOSITORY}/releases'
 PAGE_SIZE = 100
 MAX_PAGES = 10
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
@@ -23,10 +28,15 @@ class Release:
     notes: str
     prerelease: bool
     complete: bool = True
+    source: str = 'github'
+    checked_sources: tuple = ()
+    unavailable_sources: tuple = ()
 
 
-def release_page(data):
+def release_page(data, provider='github'):
     """Ignore drafts and unrelated tags, including no executable release titles."""
+    if provider not in ('github', 'gitee'):
+        raise ValueError('未知发布来源')
     values = json.loads(data)
     if not isinstance(values, list):
         raise ValueError('发布接口返回了无效数据。')
@@ -45,10 +55,11 @@ def release_page(data):
         except ValueError:
             continue
         # Build links ourselves; never open untrusted URLs returned in metadata.
-        url = RELEASES_URL + '/tag/' + quote(tag, safe='')
+        base = GITEE_RELEASES_URL if provider == 'gitee' else RELEASES_URL
+        url = base + '/tag/' + quote(tag, safe='')
         notes = value.get('body')
         notes = notes[:30000] if isinstance(notes, str) and notes.strip() else '该版本未提供更新说明。'
-        releases.append(Release(version, key, url, notes, bool(value.get('prerelease'))))
+        releases.append(Release(version, key, url, notes, bool(value.get('prerelease')), source=provider))
     return releases
 
 
@@ -102,7 +113,16 @@ def release_feed(data):
 
 
 def official_release_url(value):
-    parsed = urlsplit(value)
-    return (parsed.scheme == 'https' and parsed.netloc == 'github.com'
-            and (parsed.path == f'/{REPOSITORY}/releases'
-                 or parsed.path.startswith(f'/{REPOSITORY}/releases/tag/')))
+    try:
+        parsed = urlsplit(value)
+    except (ValueError, TypeError):
+        return False
+    if parsed.scheme != 'https' or parsed.query or parsed.fragment:
+        return False
+    repositories = {'github.com': REPOSITORY, 'gitee.com': GITEE_REPOSITORY}
+    repository = repositories.get(parsed.netloc)
+    if repository is None:
+        return False
+    base = f'/{repository}/releases'
+    return parsed.path == base or (parsed.path.startswith(base + '/tag/')
+                                  and len(parsed.path) > len(base + '/tag/'))

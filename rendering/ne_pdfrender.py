@@ -1,6 +1,7 @@
 """UI-owned bitmap LRU; a separate document is owned solely by its worker."""
 from collections import OrderedDict
 from threading import Condition
+from infrastructure.ne_diagnostic_thread import DiagnosticQThread
 from PyQt6.QtCore import QObject,QThread,QSize,pyqtSignal
 from PyQt6.QtGui import QImage
 from PyQt6.QtPdf import QPdfDocument
@@ -21,7 +22,7 @@ def render_pdf_page(document,page,size,*,supersample=False):
     return image.scaled(size,Qt.AspectRatioMode.IgnoreAspectRatio,Qt.TransformationMode.SmoothTransformation)
 
 
-class PdfWorker(QThread):
+class PdfWorker(DiagnosticQThread):
     rendered=pyqtSignal(object,QImage,str)
 
     def __init__(self,path,parent=None,*,supersample=False):

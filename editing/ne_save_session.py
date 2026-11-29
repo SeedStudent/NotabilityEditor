@@ -4,6 +4,7 @@ The session baseline retains original assets for undo after structural saves.
 Every NTB is rebuilt from that baseline plus cumulative edits, never from an
 already rewritten archive. Recovery files are private application data.
 """
+from infrastructure.ne_diagnostics import operation as diagnostic_operation
 import copy
 from document_core import SnapshotStore
 from document_core.snapshot import FrozenDict
@@ -20,13 +21,15 @@ import threading
 import uuid
 from zipfile import ZipFile
 
+from infrastructure.ne_diagnostic_thread import DiagnosticQThread
 from PyQt6.QtCore import QLockFile, QThread, pyqtSignal
 from editing.ne_edits import Stroke
 from formats.ne_loader import LoadCancelled
 
 
 def recovery_root():
-    return Path(os.environ.get('LOCALAPPDATA', str(Path.home() / '.local' / 'share'))) / 'NotabilityEditor' / 'recovery'
+    from platform_integration.ne_paths import data_directory
+    return data_directory() / 'recovery'
 
 
 def file_stamp(path):
@@ -65,7 +68,9 @@ def capture(canvas, revision, thumbnail=None):
         return pages, canvas.image_layers.referenced_assets(pages)
     payload = store.get('images', (keys, image_digest), images)
     changes, locks, deletions, layers = store.get('native', native_digest, lambda: (
-        native.changes, native.lock_changes, native.deletion_changes, native.layer_changes))
+        native.changes, native.lock_changes,
+        set(native.deletion_changes)|set(getattr(canvas,'sticky_connector_ids',()))|set(getattr(canvas,'rich_text_ids',())),
+        native.layer_changes))
     data = FrozenDict(hidden=hidden, added=added, thumbnail=thumbnail, page_plan=plan,
                      image_payload=payload, native_image_changes=changes,
                      native_image_lock_changes=locks, native_image_deletions=deletions,
@@ -81,6 +86,8 @@ def _atomic_bytes(path, blob):
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(name, path)
+        from core.ne_durable import sync_directory
+        sync_directory(path.parent)
     finally:
         Path(name).unlink(missing_ok=True)
 
@@ -89,7 +96,14 @@ def _encode(value, folder, cancelled):
     if cancelled():
         raise LoadCancelled()
     if isinstance(value, Stroke):
-        return {'type': 'stroke', 'value': _encode({f.name: getattr(value, f.name) for f in fields(Stroke)}, folder, cancelled)}
+        import struct, base64
+        def packed(points):
+            if points is None: return None
+            return base64.b64encode(b''.join(struct.pack('<dd', x, y) for x, y in points)).decode('ascii')
+        values = {f.name: getattr(value, f.name) for f in fields(Stroke)}
+        values['points'] = packed(value.points)
+        values['outline'] = packed(value.outline)
+        return {'type': 'stroke_binary', 'value': _encode(values, folder, cancelled)}
     if isinstance(value, bytes):
         digest = hashlib.sha256(value).hexdigest()
         path = folder / digest
@@ -110,6 +124,9 @@ def _decode(value, folder):
     if not isinstance(value, dict):
         return value
     kind, data = value['type'], value['value']
+    if kind == 'added_blocks':
+        from editing.ne_delta_store import decode_blocks
+        return decode_blocks(data, folder, _decode)
     if kind == 'blob':
         if len(data) != 64 or any(c not in '0123456789abcdef' for c in data):
             raise ValueError('恢复素材路径无效')
@@ -119,6 +136,16 @@ def _decode(value, folder):
         return blob
     if kind == 'dict':
         return {_decode(k, folder): _decode(v, folder) for k, v in data}
+    if kind == 'stroke_binary':
+        import struct, base64
+        values = _decode(data, folder)
+        for name in ('points', 'outline'):
+            blob = values[name]
+            if blob is not None:
+                blob = base64.b64decode(blob,validate=True)
+                if len(blob) % 16: raise ValueError('恢复笔迹坐标长度无效')
+                values[name] = tuple(struct.iter_unpack('<dd', blob))
+        return Stroke(**values)
     if kind == 'stroke':
         return Stroke(**_decode(data, folder))
     constructors = {'tuple': tuple, 'list': list, 'set': set}
@@ -140,6 +167,14 @@ class SaveSession:
         self.revision = -1
         self.saved_revision = -1
         self.validation_cache = OrderedDict()
+        from core.ne_archive_proof import ArchiveProofs
+        from core.ne_parallel_zip import DeflateCache
+        self.archive_proofs=ArchiveProofs()
+        self.deflate_cache=DeflateCache()
+        from editing.ne_delta_store import DeltaStore
+        self.delta_store = DeltaStore()
+        from editing.ne_checkpoint_db import CheckpointStore
+        self.checkpoint_store = CheckpointStore(self.folder)
         self.closed = False
 
     def ensure_baseline(self, cancelled=lambda: False):
@@ -162,8 +197,10 @@ class SaveSession:
                         output.write(chunk)
                     output.flush()
                     os.fsync(output.fileno())
-                with ZipFile(temporary) as archive:
-                    if archive.read('noteBundle') != self.bundle:
+                from core.ne_archive_proof import read_bundle
+                from core.ne_save_work import session_validation
+                with session_validation(self.validation_cache,self.archive_proofs,self.deflate_cache), ZipFile(temporary) as archive:
+                    if read_bundle(archive,self.bundle) != self.bundle:
                         raise ValueError('原文件与打开时的笔记基准不一致，已停止保存。')
                 if file_stamp(self.source) != self.source_stamp:
                     raise ValueError('建立保存基准时原文件发生变化，已停止保存。')
@@ -179,12 +216,23 @@ class SaveSession:
                 return
             blobs = self.folder / 'blobs'
             blobs.mkdir(exist_ok=True)
+            # Persist only new/changed 64-stroke blocks; publish the manifest
+            # after all referenced blocks have been flushed durably.
+            data = dict(snapshot.data)
+            added = self.delta_store.encode_added(data.pop('added', ()), blobs,
+                         _encode, _atomic_bytes, cancelled)
+            encoded = _encode(data, blobs, cancelled)
+            encoded['value'].append(['added', added])
             payload = dict(version=1, source=self.source, target=str(target),
                            revision=snapshot.revision, updated=datetime.now(timezone.utc).isoformat(),
-                           data=_encode(snapshot.data, blobs, cancelled))
+                           data=encoded)
             if cancelled():
                 raise LoadCancelled()
-            _atomic_bytes(self.folder / 'snapshot.json', json.dumps(payload, ensure_ascii=False, allow_nan=False).encode('utf-8'))
+            from editing.ne_checkpoint_db import commit
+            commit(self.folder, payload, store=self.checkpoint_store)
+            marker = self.folder / 'snapshot.json'
+            if not marker.exists():
+                _atomic_bytes(marker, b'{"storage":"sqlite-v1"}')
             self.revision = snapshot.revision
 
     def saved(self, revision):
@@ -198,23 +246,29 @@ class SaveSession:
     def close(self):
         with self.mutex:
             self.validation_cache.clear()
+            self.archive_proofs.clear()
+            self.deflate_cache.clear()
+            self.checkpoint_store.close()
             self.closed = True
             self.lock.unlock()
             remove_recovery(self.folder)
 
 
-class SnapshotWorker(QThread):
+class SnapshotWorker(DiagnosticQThread):
     failed = pyqtSignal(str)
     baseline_ready = pyqtSignal(str)
+    durable = pyqtSignal(int)
     def __init__(self, session, snapshot, target, parent=None):
         super().__init__(parent)
         self.session, self.snapshot, self.target = session, snapshot, target
         self.stop = threading.Event()
 
+    @diagnostic_operation('snapshot')
     def run(self):
         try:
             self.baseline_ready.emit(self.session.ensure_baseline(self.stop.is_set))
             self.session.persist(self.snapshot, self.target, self.stop.is_set)
+            self.durable.emit(self.snapshot.revision)
         except LoadCancelled:
             pass
         except Exception as exc:
@@ -241,7 +295,30 @@ class RecoveryScan:
     issues: list
 
 
-def scan_recoveries():
+def _recovery_notice_key(payload):
+    return {key: payload[key] for key in ('source', 'target', 'revision', 'updated')}
+
+
+def dismiss_recovery_notices(entries):
+    root = recovery_root().resolve()
+    for folder, payload in entries:
+        folder = Path(folder).resolve()
+        if folder.parent != root or len(folder.name) != 32 or any(char not in '0123456789abcdef' for char in folder.name):
+            raise ValueError('恢复目录不在应用专属空间')
+        lock = QLockFile(str(folder / 'owner.lock'))
+        if not lock.tryLock(0):
+            if lock.error() == QLockFile.LockError.LockFailedError:
+                continue
+            raise OSError('无法保存恢复提醒状态，请检查目录权限。')
+        try:
+            notice = _recovery_notice_key(payload)
+            if notice == _recovery_notice_key(_recovery_payload(folder)):
+                _atomic_bytes(folder / 'dismissed-notice.json', json.dumps(notice).encode('utf-8'))
+        finally:
+            lock.unlock()
+
+
+def scan_recoveries(*, startup_only=False):
     """Keep damaged sessions visible, separate from healthy recoverable edits."""
     result = RecoveryScan([], [])
     root = recovery_root()
@@ -261,6 +338,13 @@ def scan_recoveries():
             _recovery_data(payload, entry.parent)
             with ZipFile(entry.parent / 'baseline.ntb') as archive:
                 archive.read('noteBundle')
+            if startup_only:
+                try:
+                    dismissed = json.loads((entry.parent / 'dismissed-notice.json').read_text(encoding='utf-8'))
+                except (OSError, ValueError):
+                    dismissed = None
+                if dismissed == _recovery_notice_key(payload):
+                    continue
             result.entries.append((entry.parent, payload))
         except Exception as exc:
             result.issues.append(RecoveryIssue(entry.parent, str(exc) or type(exc).__name__))
@@ -277,6 +361,9 @@ def pending_recoveries():
 
 def _recovery_payload(folder):
     payload = json.loads((folder / 'snapshot.json').read_text(encoding='utf-8'))
+    if isinstance(payload, dict) and payload.get('storage') == 'sqlite-v1':
+        from editing.ne_checkpoint_db import read
+        payload = read(folder)
     if not isinstance(payload, dict) or payload.get('version') != 1:
         raise ValueError('不支持的恢复快照版本')
     if (any(not isinstance(payload.get(k), str) or not payload[k]

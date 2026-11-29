@@ -21,14 +21,23 @@ def disabled_key(version=None):
 DISABLED_KEY = disabled_key()
 # Legacy seen records are preserved but no longer control the reminder.
 SEEN_PREFIX = 'startup/registration_seen/'
+# Each version gets one reminder unless it opts out; install-time registration
+# no longer silences a freshly installed or updated version.
+PROMPTED_PREFIX = 'startup/registration_prompted/'
+
+
+def prompted_key(version=None):
+    return PROMPTED_PREFIX + (VERSION if version is None else version)
 
 
 def should_prompt(settings, registration, *, version=VERSION):
-    """Only this version's opt-out or a current/newer registration can skip."""
+    """Ask once per version; only this version's opt-out or a newer registration skips."""
     if settings.value(disabled_key(version), False, type=bool):
         return False
+    if settings.value(prompted_key(version), False, type=bool):
+        return False
     order = registered_version_order(registration, version)
-    return order is None or order < 0
+    return order is None or order <= 0
 
 
 class StartupRegistrationDialog(QDialog):
@@ -182,6 +191,7 @@ def show_startup_registration(owner, *, finished=None):
     owner._startup_registration_dialog = dialog
     def closed(_result):
         settings.setValue(opt_out_key, dialog.never_ask.isChecked())
+        settings.setValue(prompted_key(current_version), True)
         settings.sync()
         owner._startup_registration_dialog = None
         dialog.deleteLater()
