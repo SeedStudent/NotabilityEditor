@@ -79,7 +79,7 @@ def _hash_path(path, cancelled):
 
 def _pdf_subset(source, target, indexes, cancelled):
     try:
-        import fitz  # PyMuPDF, used without rasterising any pages.
+        import pymupdf as fitz  # Used without rasterising any pages.
     except ImportError as exc:
         raise PdfPruneError('缺少 PyMuPDF；请使用最新 INSTALL.bat 安装依赖后重新构建') from exc
     with fitz.open(str(source)) as doc:
@@ -119,11 +119,17 @@ def trim_embedded_pdf_pages(archive, saved_bundle: bytes, temporary_directory,
     """
     buf, _, events, _ = validate_page_structure(saved_bundle)
     refs = _references(buf, events)
+    from formats.ne_template_pdf import document_template_pdf
+    template = document_template_pdf(events, buf)
     names = set(archive.namelist())
     changes = bytearray(saved_bundle)
     created = {}
     temp = Path(temporary_directory)
     for key, entries in refs.items():
+        # Notebook paper may still be needed after every explicit PDF page
+        # is deleted. Never rewrite its shared asset using page-only liveness.
+        if template is not None and key == template['asset']:
+            continue
         if cancelled():
             raise PdfPruneError('用户取消操作；原笔记未修改')
         name = f'assets/{key}.pdf'

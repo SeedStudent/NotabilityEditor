@@ -14,8 +14,9 @@ from dataclasses import replace
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
-import fitz
+import pymupdf as fitz
 import formats.ne_ntb as n
+from formats.ne_schema_version import MODERN_PAGE_VERSIONS, NATIVE_WRITE_VERSIONS
 from formats.ne_native import Builder, NativeWriteError, read_structure
 from import_export.ne_official_pdf import _replace_template
 from core.ne_safecommit import replace_with_retry
@@ -322,6 +323,14 @@ def grouped_pdf_page_management_info(bundle, path):
     event kinds are excluded rather than silently flattened or discarded.
     """
     buf,root,events=read_structure(bundle)
+    from formats.ne_template_pdf import document_template_pdf
+    if document_template_pdf(events,buf) is not None:
+        # Materializing page backgrounds replaces the PDF asset and would
+        # leave the notebook template pointing at a missing original asset.
+        return None
+    version=buf.u16(root.field(7)) if root.field(7) else None
+    if root.slots!=8 or root.field(2) or version not in NATIVE_WRITE_VERSIONS:
+        return None
     layout=n.grouped_pdf_page_records(events,buf)
     if not layout:
         return None
@@ -423,7 +432,7 @@ def _preserve_document_metadata(bundle, source):
         return data[field] if field and field<len(data) else None
 
     buf,root,events=read_structure(bundle)
-    src,_,source_events=read_structure(source)
+    src,source_root,source_events=read_structure(source)
     metadata=[event for _,event in source_events
               if event_kind(source,event)==1]
     if not metadata:
@@ -432,6 +441,13 @@ def _preserve_document_metadata(bundle, source):
           if event_kind(bundle,event)!=1]
     builder=Builder()
     builder.data=bytearray(bundle[:root.offset+root.osize])
+    source_version=(src.u16(source_root.field(7)) if source_root.field(7) else None)
+    if source_version not in NATIVE_WRITE_VERSIONS:
+        raise NativeWriteError('源 NTB 结构版本尚未适配，不能按旧模板重建页面')
+    if source_version in MODERN_PAGE_VERSIONS:
+        if not root.field(7):
+            raise NativeWriteError('输出模板缺少 NTB 结构版本字段')
+        struct.pack_into('<H',builder.data,root.field(7),source_version)
     vector=builder.vector(b'\0'*(4*(len(metadata)+len(kept))),
                           len(metadata)+len(kept))
     builder.uoffset(root.field(6),vector)
@@ -549,10 +565,19 @@ def materialize_grouped_pdf_pages(source,target,plan,*,expected_bundle=None,
                     if type(pdf_index) is not int or not 0<=pdf_index<pdf.page_count:
                         raise NativeWriteError(f'第 {new_page+1} 页 PDF 引用无效')
                     source_page=pdf[pdf_index]
-                    crop_sizes.append((source_page.rect.width,
-                                       source_page.rect.height))
-                    output.insert_pdf(pdf,from_page=pdf_index,to_page=pdf_index,
-                                      links=True,annots=True)
+                    if spec.get('page_size_changed'):
+                        if source_page.get_links() or list(source_page.annots() or ()) or list(source_page.widgets() or ()):
+                            raise NativeWriteError('含 PDF 批注、链接或表单的底页暂不支持改变方向')
+                        width,height=sizes[new_page]
+                        page=output.new_page(width=width,height=height)
+                        if source_page.get_contents():
+                            page.show_pdf_page(page.rect,pdf,pdf_index,keep_proportion=True)
+                        crop_sizes.append((width,height))
+                    else:
+                        crop_sizes.append((source_page.rect.width,
+                                           source_page.rect.height))
+                        output.insert_pdf(pdf,from_page=pdf_index,to_page=pdf_index,
+                                          links=True,annots=True)
                 else:
                     width,height=sizes[new_page]
                     page=output.new_page(width=width,height=height)

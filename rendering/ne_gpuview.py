@@ -34,6 +34,7 @@ class GpuViewport(QObject):
         self._dirty=None;self._frame_key=None
         self._paint_serial=0;self._request_serial=0;self._awaiting_frame=False
         self._frames=0;self._slow_frames=0
+        self._last_flush=0.
         self._frame_timer=QTimer(self);self._frame_timer.setSingleShot(True)
         self._frame_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._frame_timer.setInterval(self.FRAME_INTERVAL_MS)
@@ -55,6 +56,7 @@ class GpuViewport(QObject):
         self._generation+=1;self.active=False
         self._frame_timer.stop();self._stall_timer.stop();self._awaiting_frame=False
         self._dirty=None;self._frame_key=None;self._frames=0;self._slow_frames=0
+        self._last_flush=0.
         if self.canvas is not None and not sip.isdeleted(self.canvas):
             self.canvas.removeEventFilter(self);self.canvas._gpu_view=None;self.canvas.update()
         self.canvas=None
@@ -236,7 +238,11 @@ class GpuViewport(QObject):
             if damage.isEmpty():return
             self._dirty=self._dirty.united(damage)
             if self._dirty.rectCount()>64:self._dirty=QRegion(self._dirty.boundingRect())
-        if not self._frame_timer.isActive():self._frame_timer.start()
+        if not self._frame_timer.isActive():
+            # Throttle from the last submission, so idle input does not pay
+            # a full timer interval before the display's own synchronization.
+            remaining=self.FRAME_INTERVAL_MS-(perf_counter()-self._last_flush)*1000
+            self._frame_timer.start(max(0,math.ceil(remaining)))
 
     def _flush_update(self):
         surface=self.surface
@@ -247,6 +253,7 @@ class GpuViewport(QObject):
         if self._dirty is not None and self._dirty.isEmpty():return
         if not self._awaiting_frame:
             self._awaiting_frame=True;self._request_serial=self._paint_serial;self._stall_timer.start()
+        self._last_flush=perf_counter()
         surface.update()
 
     def eventFilter(self,obj,event):

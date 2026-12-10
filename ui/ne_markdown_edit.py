@@ -4,7 +4,7 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtGui import (QTextCursor, QTextCharFormat, QTextBlockFormat, QTextListFormat,
                         QTextFormat, QTextDocumentFragment, QFont, QColor, QSyntaxHighlighter)
 from PyQt6.QtWidgets import QTextEdit, QPlainTextEdit, QApplication
-from images import ne_markdown as md, ne_rich_text as rich
+from images import ne_markdown_codec as codec, ne_markdown_render as md, ne_rich_text as rich
 
 
 class CompositionMixin:
@@ -68,7 +68,7 @@ class MarkdownViewHighlighter(QSyntaxHighlighter):
                     char.setForeground(QColor(0, 0, 0, 0))
             else:
                 char = rich.char_format(run)
-            self.setFormat(start, length, char)
+            self.setFormat(codec.utf16(text[:start]), codec.utf16(text[start:start+length]), char)
 
 
 class MarkdownTextEdit(CompositionMixin, QTextEdit):
@@ -123,6 +123,10 @@ class MarkdownTextEdit(CompositionMixin, QTextEdit):
             block = self.textCursor().block()
             if block.isValid() and block.userState() <= 0:
                 block.setUserState(rich.RAW_STATE)
+                # Paste can finish before the raw state is assigned. Repaint
+                # this block now rather than waiting for another keystroke.
+                if self.highlighter is not None:
+                    self.highlighter.rehighlightBlock(block)
 
     def keyPressEvent(self, event):
         if self.preedit:
@@ -162,18 +166,24 @@ class MarkdownTextEdit(CompositionMixin, QTextEdit):
         text = mime.text()
         if len(text) > 60000:
             return
-        if '\n' in text and re.search(r'(?m)^(?:#{1,6} |[-*] |\d+\. |> |```|\|)', text):
+        markdown = re.search(r'(?m)^(?:#{1,6} |[-*] |\d+\. |> |```|\|)|[*_`~]|==|\[[^\]\n]+\]\(|</?(?:p|span|a|u|sup|sub|strong|em|code)\b', text)
+        if '\n' in text and markdown:
             try:
                 source_backed = rich.source_document(self.document())
                 doc = md.editor_parse(text, self.note_style) if source_backed else md.parse(text, self.note_style)
-                states = [block.userState() for block in doc]
-                cursor = self.textCursor(); cursor.insertFragment(QTextDocumentFragment(doc))
+                states = []; block = doc.begin()
+                while block.isValid():
+                    states.append(block.userState()); block = block.next()
+                cursor = self.textCursor(); start = cursor.selectionStart()
+                cursor.insertFragment(QTextDocumentFragment(doc))
                 if source_backed:
-                    block = cursor.block()
+                    block = self.document().findBlock(start)
                     for state in states:
                         if not block.isValid(): break
                         if state > 0: block.setUserState(state)
                         block = block.next()
+                    if self.highlighter is not None:
+                        self.highlighter.rehighlight()
                 self.setTextCursor(cursor)
                 return
             except ValueError:
@@ -186,7 +196,7 @@ class MarkdownTextEdit(CompositionMixin, QTextEdit):
         """Block-level shortcuts only; inline Markdown stays as literal text."""
         if self.preedit:return
         cursor = self.textCursor(); block = cursor.block(); text = block.text()
-        if cursor.hasSelection() or cursor.position() != block.position() + md.utf16(text):return
+        if cursor.hasSelection() or cursor.position() != block.position() + codec.utf16(text):return
         if block.blockFormat().nonBreakableLines():return
         heading = re.fullmatch(r'(#{1,6}) ', text)
         task = re.fullmatch(r'\[([ xX])\] ', text) if cursor.currentList() else None
@@ -217,4 +227,4 @@ class MarkdownHighlighter(QSyntaxHighlighter):
             for match in re.finditer(pattern, text):
                 fmt = QTextCharFormat(); fmt.setForeground(QColor(color))
                 if bold:fmt.setFontWeight(QFont.Weight.Bold)
-                self.setFormat(md.utf16(text[:match.start()]), md.utf16(match.group()), fmt)
+                self.setFormat(codec.utf16(text[:match.start()]), codec.utf16(match.group()), fmt)

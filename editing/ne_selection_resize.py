@@ -40,7 +40,7 @@ class SelectionResizeMixin:
         page=self.selection_page
         nw,nh=self.editPageSize(page);dw,dh=self.draw_sizes[page]
         rect=bounds.adjusted(-3,-3,3,3)
-        center_x=(self.width()-dw)/2+rect.center().x()*dw/nw
+        center_x=self.pageLeft(page)+rect.center().x()*dw/nw
         center_y=self.pageTop(page)+rect.center().y()*dh/nh
         # A tiny dot's handles overlap. Keep its center available for moving.
         if (rect.width()*dw/nw<24 and rect.height()*dh/nh<24
@@ -48,7 +48,7 @@ class SelectionResizeMixin:
         corners=(rect.topLeft(),rect.topRight(),rect.bottomLeft(),rect.bottomRight())
         hits=[]
         for index,point in enumerate(corners):
-            x=(self.width()-dw)/2+point.x()*dw/nw;y=self.pageTop(page)+point.y()*dh/nh
+            x=self.pageLeft(page)+point.x()*dw/nw;y=self.pageTop(page)+point.y()*dh/nh
             distance=(position.x()-x)**2+(position.y()-y)**2
             if distance<=9**2:hits.append((distance,index))
         return min(hits)[1] if hits else None
@@ -61,7 +61,7 @@ class SelectionResizeMixin:
 
     def _selectionPagePoint(self, page, position):
         nw,nh=self.editPageSize(page);dw,dh=self.draw_sizes[page]
-        return ((position.x()-(self.width()-dw)/2)*nw/dw,
+        return ((position.x()-self.pageLeft(page))*nw/dw,
                 (position.y()-self.pageTop(page))*nh/dh)
 
     def _boundedSelectionScale(self, bounds, anchor, requested):

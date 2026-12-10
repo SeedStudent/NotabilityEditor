@@ -4,6 +4,9 @@ from PyQt6.QtGui import QColor, QIcon, QPixmap, QPainter, QPainterPath
 from PyQt6.QtWidgets import QColorDialog, QDoubleSpinBox, QLabel, QToolButton, QMenu, QWidget, QWidgetAction, QGridLayout
 from formats.ne_tape import PATTERNS
 from rendering.ne_tape_patterns import paint_tape
+from ui.ne_shortcut_data import default_bindings
+
+DEFAULTS=default_bindings()
 
 PASTELS = ('#e5f5ff','#f5bdb6','#9fd2d3','#ffd1a0','#ddd7eb')
 COLORS = ('#ffff00','#ffaa00','#f23b28','#ff00dd','#aaff00','#66bb44','#aa00cc','#663399',
@@ -82,8 +85,8 @@ def build_controls(owner, panel):
         action.triggered.connect(lambda checked=False,v=value:set_pattern(v)); pattern_actions.append((value,action))
     pattern_button.setMenu(patterns); pattern_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
     row.addWidget(pattern_button); refresh()
-    owner.tape_reveal_action = owner.action(panel,'临时揭开全部胶带',lambda:None,'Ctrl+Shift+T')
+    owner.tape_reveal_action = owner.action(panel,'临时揭开全部胶带',lambda:None,DEFAULTS['tape_reveal'])
     owner.tape_reveal_action.setCheckable(True)
-    owner.tape_reveal_action.setToolTip('再次点击恢复遮盖；保存和导出保留遮盖（Ctrl+Shift+T）')
+    owner.tape_reveal_action.setToolTip('再次点击恢复遮盖；保存和导出保留遮盖（'+DEFAULTS['tape_reveal']+'）')
     owner.tape_reveal_action.toggled.connect(lambda checked:owner.canvas.setTapeRevealed(checked) if hasattr(owner.canvas,'setTapeRevealed') else None)
     button = QToolButton(); button.setDefaultAction(owner.tape_reveal_action); row.addWidget(button); row.addStretch()

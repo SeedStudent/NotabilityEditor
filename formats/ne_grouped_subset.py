@@ -12,7 +12,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
-import fitz
+import pymupdf as fitz
 
 import formats.ne_ntb as ntb
 from import_export.ne_official_pdf import (_record_tables, pdf_to_official_template_ntb,

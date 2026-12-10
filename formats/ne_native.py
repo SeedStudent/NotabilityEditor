@@ -12,6 +12,7 @@ from core.ne_safecommit import replace_with_retry
 import formats.ne_ntb as n
 from core.ne_save_work import checked_once, stage
 from core.ne_archive_proof import read_bundle
+from formats.ne_schema_version import NATIVE_WRITE_VERSIONS, MODERN_PAGE_VERSIONS
 
 class NativeWriteError(ValueError):pass
 
@@ -119,9 +120,14 @@ def point_blob(points):
     return bytes(output)
 
 
-def curve_blob(stroke):
+def curve_blob(stroke,paths=None):
     """Encode the displayed captured cubics, preserving them after reopening."""
-    path=stroke.render_path;origin=stroke.points[0];records=[];index=0
+    if paths is None:path=stroke.render_path
+    else:
+        from PyQt6.QtGui import QPainterPath
+        path=QPainterPath()
+        for part in paths:path.addPath(part.render_path)
+    origin=stroke.points[0];records=[];index=0
     while index<path.elementCount():
         element=path.elementAt(index)
         if element.isMoveTo():command=3;vertices=(element,);index+=1
@@ -132,8 +138,25 @@ def curve_blob(stroke):
             command=0;vertices=tuple(path.elementAt(index+k) for k in range(3));index+=3
         coords=tuple(v for p in vertices for v in (p.x-origin[0],p.y-origin[1]))
         records.append(bytes((command,))+struct.pack('<'+'f'*len(coords),*coords)+struct.pack('<eeBB',1.,1.,255,0))
-    if not 2<=len(records)<=65535:return point_blob(stroke.points)
+    if not 2<=len(records)<=65535:
+        if paths is not None:raise NativeWriteError('图形采样点数量超出保存范围')
+        return point_blob(stroke.points)
     return struct.pack('<BH',1,len(records))+b''.join(records)
+
+
+def _native_stroke_groups(added):
+    """Keep adjacent shape paths in one native event without changing z-order."""
+    result=[]
+    previous=None
+    for page,stroke in added:
+        key=(page,stroke.shape_group,stroke.color,stroke.width,stroke.opacity,stroke.tool)
+        eligible=bool(stroke.shape_group and stroke.outline is None and stroke.geometry_is_linear)
+        if eligible and key==previous:
+            result[-1][1].append(stroke)
+        else:
+            result.append((page,[stroke]))
+        previous=key if eligible else None
+    return result
 
 
 def outline_blob(points,origin):
@@ -185,12 +208,14 @@ _AppendContext=namedtuple('_AppendContext',['data', 'buf', 'events', 'grouped_pa
 @checked_once
 def _append_context(data):
     buf,root,events=read_structure(data)
+    from formats.ne_whiteboard import validate_write_layout
+    validate_write_layout(data, structure=(buf,root,events))
     version = buf.u16(root.field(7)) if root.field(7) and buf.valid(root.field(7), 2) else None
     # V18 has a legacy grouped-page layout. For newer versions, validate
     # actual page/event structure, not a hard-coded 19/20 version whitelist.
     # Unknown fields, event types and author layouts still abort in the
     # structural validator. This is NOT a promise of every future schema.
-    if root.slots != 8 or root.field(2) or version is None or version < 18:
+    if root.slots != 8 or root.field(2) or version not in NATIVE_WRITE_VERSIONS:
         raise NativeWriteError(f'NTB 结构版本 {version} 尚未验证笔迹写入，已停止保存以保护原数据')
     modern = version >= 19
     records = n.page_records(events,buf) if modern else []
@@ -198,7 +223,8 @@ def _append_context(data):
                         or n.mixed_grouped_pdf_page_records(events,buf))
     native_paper_layout=n.native_paper_page_records(events,buf,version)
     from formats.ne_paper_graph import paper_graph
-    paper_layout=paper_graph(events,buf,version)
+    paper_layout=(paper_graph(events,buf,version)
+                  or (native_paper_layout if version in MODERN_PAGE_VERSIONS else None))
     group_count=(len(paper_layout['records']) if paper_layout else
                  len(grouped_pdf_layout['records'])
                  if grouped_pdf_layout else
@@ -285,14 +311,20 @@ def build_bundle(data,hidden,added,*,new_title=None,native_image_lock_events=Non
                 raise NativeWriteError('隐藏目标不是本 NTB 的原生图片或便签箭头')
         if native_image_deletions & n.hidden_image_event_ids(events,buf):
             raise NativeWriteError('原生图片已隐藏，不能重复删除')
+    from formats.ne_whiteboard import layout_mode, WHITEBOARD, validate_stroke_bounds
+    board=layout_mode(structure=(buf,root,events)) == WHITEBOARD
     for page,stroke in added:
         if not 0<=page<page_count or not math.isfinite(stroke.width) or not 0<stroke.width<=1000:
             raise NativeWriteError('笔迹页码或宽度无效')
         if not stroke.points or not all(math.isfinite(v) and abs(v)<1e7 for p in stroke.points for v in p):
             raise NativeWriteError('笔迹坐标无效')
+        if board:
+            try:validate_stroke_bounds(stroke)
+            except ValueError as exc:raise NativeWriteError(str(exc)) from exc
+    grouped_added=_native_stroke_groups(added)
     # Place the relocated root and event vector before both new and old tables.
     builder=Builder();builder.data=bytearray(data[:root.offset+root.osize])
-    count=len(events)+len(added)+len(native_image_lock_events)+len(native_image_layer_changes)+(1 if hidden or native_image_deletions else 0)+(1 if new_title is not None else 0)
+    count=len(events)+len(grouped_added)+len(native_image_lock_events)+len(native_image_layer_changes)+(1 if hidden or native_image_deletions else 0)+(1 if new_title is not None else 0)
     vector=builder.vector(b'\0'*(4*count),count)
     builder.uoffset(root.field(6),vector)
     sequence=max(ids)+1;timestamp=max(int(time.time()*1000),last_time+1)
@@ -318,7 +350,8 @@ def build_bundle(data,hidden,added,*,new_title=None,native_image_lock_events=Non
             refs=sorted(set(hidden)|native_image_deletions) if slot==0 else []
             target=builder.vector(b''.join(struct.pack('<2I',0,v) for v in refs),len(refs))
             builder.uoffset(fields[slot],target)
-    for page,stroke in added:
+    for page,parts in grouped_added:
+        stroke=parts[0]
         field=envelope(15)
         color=bytes.fromhex(stroke.color.lstrip('#'))+bytes([round(max(0.,min(1.,stroke.opacity))*255)])
         page_ref=((0,*paper_layout['references'][page]) if paper_layout else
@@ -342,7 +375,8 @@ def build_bundle(data,hidden,added,*,new_title=None,native_image_lock_events=Non
         # match the source layout instead of synthesizing optional vectors.
         payload,fields=builder.table(12 if modern and not grouped_pages else 11 if stroke.outline is not None else 10,payload_fields)
         builder.uoffset(field,payload)
-        blob=(curve_blob(stroke) if stroke.geometry_is_smoothed and not stroke.geometry_is_linear
+        blob=(curve_blob(stroke,parts) if len(parts)>1 else
+              curve_blob(stroke) if stroke.geometry_is_smoothed and not stroke.geometry_is_linear
               and stroke.outline is None else point_blob(stroke.points))
         target=builder.vector(blob,len(blob));builder.uoffset(fields[9],target)
         if 10 in fields:
@@ -471,6 +505,12 @@ def write_ntb(source,target,hidden,added,progress=lambda value:None,cancelled=la
         progress(value)
     check(0)
     stage("baseline_and_bundle")
+    from formats.ne_whiteboard import validate_write_layout
+    with ZipFile(source) as probe:
+        current = read_bundle(probe, expected_bundle)
+        validate_write_layout(current, page_plan=page_plan)
+        if base_bundle is not None:
+            validate_write_layout(base_bundle, page_plan=page_plan)
     combined_images = bool(page_plan is not None and (native_image_changes or
         native_image_lock_changes or native_image_deletions or native_image_layer_changes))
     if (combined_images and native_image_deletions and not
@@ -548,7 +588,8 @@ def write_ntb(source,target,hidden,added,progress=lambda value:None,cancelled=la
                 else:
                     native_paper = True
         # ALL ZipFile handles above have now been closed.
-        if native_paper:
+        orientation_changed=any(spec.get('page_size_changed') for spec in page_plan)
+        if native_paper and not orientation_changed:
             if image_payload is not None:
                 descriptor,native_stage=tempfile.mkstemp(
                     prefix='.ne-paper-',suffix='.ntb',dir=target.parent)
@@ -603,6 +644,9 @@ def write_ntb(source,target,hidden,added,progress=lambda value:None,cancelled=la
             if page_plan is not None:
                 from formats.ne_paper_graph import expand_paper_graph
                 baseline=expand_paper_graph(baseline)
+                if any(spec.get('page_size_changed') for spec in page_plan):
+                    from formats.ne_page_orientation import expand_orientation_pages
+                    baseline=expand_orientation_pages(baseline)
             if page_plan is not None and not combined_images:
                 from formats.ne_pagewrite import rewrite_pages
                 baseline=rewrite_pages(baseline,page_plan)
@@ -692,9 +736,12 @@ def write_ntb(source,target,hidden,added,progress=lambda value:None,cancelled=la
                         if page_plan is not None:
                             raise  # a destructive edit requires checked mapping
                     if modern_pages:
+                        from formats.ne_template_pdf import orient_saved_template
+                        bundle,template_assets=orient_saved_template(archive,bundle,pdf_work,cancelled)
                         from formats.ne_pdfgc import trim_embedded_pdf_pages, PdfPruneError
                         try:
                             bundle,extra_assets=trim_embedded_pdf_pages(archive,bundle,pdf_work,cancelled)
+                            extra_assets.update(template_assets)
                         except (NativeWriteError,PdfPruneError) as exc:
                             raise NativeWriteError('PDF 底图物理裁剪失败，原文件未修改：'+str(exc)) from exc
                 if extra_assets:
@@ -710,9 +757,12 @@ def write_ntb(source,target,hidden,added,progress=lambda value:None,cancelled=la
                     try:
                         removed_original=False
                         if page_plan is not None:
-                            original_count=len(validate_page_structure(
-                                expand_paper_graph(expand_range_pages(
-                                    normalize_grouped_pdf_pages(current_bundle))))[3])
+                            original_pages=expand_paper_graph(expand_range_pages(
+                                normalize_grouped_pdf_pages(current_bundle)))
+                            if any(spec.get('page_size_changed') for spec in page_plan):
+                                from formats.ne_page_orientation import expand_orientation_pages
+                                original_pages=expand_orientation_pages(original_pages)
+                            original_count=len(validate_page_structure(original_pages)[3])
                             still_original={p['source'] for p in page_plan if p.get('source') is not None}
                             removed_original=bool(set(range(original_count)) - still_original)
                         if removed_original or extra_assets:

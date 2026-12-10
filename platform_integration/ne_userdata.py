@@ -87,7 +87,8 @@ def _migrate_settings(destination, factory=None):
             raise OSError('设置已迁移，旧版设置暂时无法删除。')
         total += len(values)
         del old
-        if factory is QSettings and os.name == 'nt':
+        if (factory is QSettings and os.name == 'nt'
+                and QSettings.defaultFormat() == QSettings.Format.NativeFormat):
             import winreg
             key = 'Software\\' + organization + '\\' + application
             try:

@@ -40,6 +40,10 @@ class CompactReport:
 def _active_asset_hashes(buffer, events):
     """Collect every active page-PDF and image hash, rejecting unclear image refs."""
     hashes = set()
+    from formats.ne_template_pdf import document_template_pdf
+    template = document_template_pdf(events, buffer)
+    if template is not None:
+        hashes.add(template['asset'])
     pages = ntb.page_records(events, buffer)
     for page in pages:
         if page.get('asset'):

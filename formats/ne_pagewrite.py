@@ -2,6 +2,7 @@
 import math,struct,time
 from formats.ne_native import Builder,NativeWriteError,read_structure
 import formats.ne_ntb as n
+from formats.ne_schema_version import NATIVE_WRITE_VERSIONS, MODERN_PAGE_VERSIONS
 
 
 from core.ne_save_work import checked_once, checkpoint
@@ -11,7 +12,7 @@ from core.ne_save_work import checked_once, checkpoint
 def validate_page_structure(data):
     b,r,events=read_structure(data)
     version=b.u16(r.field(7)) if r.field(7) and b.valid(r.field(7),2) else None
-    if r.slots!=8 or r.field(2) or version is None or version < 18:
+    if r.slots!=8 or r.field(2) or version not in NATIVE_WRITE_VERSIONS:
         raise NativeWriteError(f'NTB 结构版本 {version} 的页面修改尚未验证；仍可阅读，支持的笔迹编辑功能不受影响。')
     # A *single* official PDF-import page event may allocate many PDF pages.
     # The existing per-page delete/reorder writer assumes one event per page;
@@ -41,12 +42,19 @@ def validate_page_structure(data):
             if identity in seen:raise NativeWriteError('重复的服务器素材确认事件')
             seen.add(identity)
             continue
-        if actor or seq in seen:raise NativeWriteError('页面管理暂不支持多作者或重复事件标识')
-        seen.add(seq);typ=data[e.field(4)];p=n.payload_table(b,e)
+        typ=data[e.field(4)];p=n.payload_table(b,e)
+        # A collaborator can append a main-text newline or whole-body style
+        # clear without owning a page. These events are retained verbatim and
+        # are validated by the same checked branches below.
+        if actor and typ not in (7,14):
+            raise NativeWriteError('页面管理暂不支持该多作者事件')
+        identity=(actor,seq)
+        if identity in seen:raise NativeWriteError('重复事件标识')
+        seen.add(identity)
         if typ not in (1,3,4,7,8,12,13,14,15,17,18,20,22,23,24,25):raise NativeWriteError(f'包含尚未验证页面重排的事件类型 {typ}')
         if typ==14:
             from formats.ne_native_text import validate_page_clear_style
-            validate_page_clear_style(b,e)
+            validate_page_clear_style(events,b,e)
         if typ==4:
             if (e.slots>6 or e.field(2) or e.field(3) or not p or p.slots>4
                     or any(p.field(i) for i in (2,3))):
@@ -54,13 +62,15 @@ def validate_page_structure(data):
         if typ in (17,23,24) and not n.valid_layer_state_event(events,b,e):
             raise NativeWriteError(f'图层状态事件类型 {typ} 的结构尚未验证')
         if typ==7:
-            # Official InsertChar: the Taylor fixture contains only a main
-            # text-body newline (unicodeScalar=10), with no location/textField
-            # references. Preserve this exact shape; do not enable arbitrary
+            # Official InsertChar: the Taylor and schema-24 66-sentence
+            # fixtures contain only a main-body newline (unicodeScalar=10).
+            # It either has no location or points at the document text body
+            # (type 8). Preserve this exact shape; do not enable arbitrary
             # text operations or page-anchored text boxes for rewriting.
             location=p.field(0) if p else 0
             text_ids={b.u32(item.field(0)+4) for _,item in events
-                      if item.field(4) and data[item.field(4)]==7 and item.field(0)}
+                      if item.field(4) and data[item.field(4)] in (7,8)
+                      and item.field(0)}
             valid_location=(not location or (b.valid(location,12)
                             and b.u32(location)==0 and b.u32(location+4) in text_ids
                             and b.u32(location+8)==0))
@@ -74,19 +84,29 @@ def validate_page_structure(data):
             if p is not None and p.slots>2:raise NativeWriteError('页面结构尚未支持')
             pages.append(seq)
         if typ==22:
-            if not p or any(p.field(i) and i not in (0,2,3,4,6,9,10,11,20) for i in range(p.slots)):
+            if not p or any(p.field(i) and i not in (0,2,3,4,5,6,9,10,11,20) for i in range(p.slots)):
                 raise NativeWriteError('图片结构含未解析的页面引用')
             # CreateBlock.zIndex is an inline uint64, also emitted by our
             # image inserter. Cloning the payload preserves it verbatim.
             if p.field(9) and not b.valid(p.field(9),8):
                 raise NativeWriteError('图片层级字段不完整')
+            # Image scale is an inline two-float value already consumed by
+            # image_records. Preserve it only when both factors are finite.
+            if p.field(5):
+                if not b.valid(p.field(5),8):
+                    raise NativeWriteError('图片缩放字段不完整')
+                values=struct.unpack_from('<2f',data,p.field(5))
+                if not all(math.isfinite(v) and 0.001<v<1000 for v in values):
+                    raise NativeWriteError('图片缩放字段无效')
     if not pages:raise NativeWriteError('没有可管理的页面')
     records=n.page_records(events,b)
     if len(records)==len(pages):pages=[record['id'] for record in records]
-    # Official schema-20 per-page notes can use a bare type-3 event rather
-    # than the two-slot insertion payload. This is distinct from grouped
-    # paper/PDF ranges. Prove every native image/ink reference resolves to a
-    # real independent page before enabling destructive operations.
+    # Official schema-20 and schema-24 per-page notes can use a bare type-3
+    # event rather than the two-slot insertion payload. Schema 24 is admitted
+    # only for this same fully anchored, one-page-per-event shape. This is
+    # distinct from grouped paper/PDF ranges. Prove every native image/ink
+    # reference resolves to a real independent page before enabling
+    # destructive operations.
     creators={b.u32(e.field(0)+4):e for _,e in events if data[e.field(4)]==3}
     page_payloads=[n.payload_table(b,creators[ident]) for ident in pages]
     if any(p is None for p in page_payloads):
@@ -94,7 +114,7 @@ def validate_page_structure(data):
         # payloadless type-3 marker, all subsequent pages insert after their
         # immediately preceding page via a one-slot anchor. Do not generalize
         # this approval to arbitrary mixtures or undocumented anchors.
-        if (version!=20 or page_payloads[0] is not None
+        if (version not in MODERN_PAGE_VERSIONS or page_payloads[0] is not None
                 or any(p is None or p.slots!=1 or not p.field(0)
                        for p in page_payloads[1:])):
             raise NativeWriteError('裸页面标记与锚定页面结构尚未匹配已知逐页格式')
@@ -130,7 +150,18 @@ def validate_page_structure(data):
 
 
 def rewrite_pages(data,plan):
+    from formats.ne_whiteboard import validate_write_layout
+    validate_write_layout(data, page_plan=plan)
     b,r,events,page_ids=validate_page_structure(data)
+    from formats.ne_template_pdf import document_template_pdf
+    template=document_template_pdf(events,b)
+    template_background=None
+    if template:
+        for _,event in events:
+            if data[event.field(4)]==1:
+                wrapper=n.child_table(b,n.payload_table(b,event),1)
+                if wrapper:
+                    template_background=n.child_table(b,wrapper,0)
     if not plan:raise NativeWriteError('笔记至少保留一页')
     sources=[p['source'] for p in plan if p['source'] is not None]
     if len(set(sources))!=len(sources) or any(not isinstance(i,int) or not 0<=i<len(page_ids) for i in sources):
@@ -241,7 +272,36 @@ def rewrite_pages(data,plan):
         pf={1:(b'\0'*4,4)}
         if previous is not None:pf[0]=(struct.pack('<3I',0,previous,0),4)
         payload,pp=builder.table(2,pf);builder.uoffset(fields[5],payload)
-        if background is not None:fixups.append((pp[1],background))
+        template_override=template is not None and 'pdf_rotation' in page
+        if template_override or (background is not None and page.get('page_size_changed')):
+            if template_override and (background is None
+                    or n.child_table(b,n.table_at(b,background),1) is None):
+                background=template_background.offset
+            original_bg=n.table_at(b,background)
+            if original_bg is None or original_bg.slots>5:
+                raise NativeWriteError('页面背景结构无法安全调整方向')
+            bg_fields={3:(struct.pack('<2f',page['width'],page['height']),4)}
+            for slot,length,alignment in ((2,4,4),(4,16,4)):
+                field=original_bg.field(slot)
+                if field:
+                    if not b.valid(field,length):raise NativeWriteError('页面背景字段不完整')
+                    bg_fields[slot]=(bytes(data[field:field+length]),alignment)
+            for slot in (0,1):
+                if original_bg.field(slot):bg_fields[slot]=(bytes(4),4)
+            if template_override:
+                rotation=page['pdf_rotation']
+                if type(rotation) is not int or rotation not in (0,90,180,270):
+                    raise NativeWriteError('自定义底页旋转角度无效')
+                width,height=page['width'],page['height']
+                if rotation in (90,270):width,height=height,width
+                bg_fields[2]=(struct.pack('<f',math.radians(rotation)),4)
+                bg_fields[3]=(struct.pack('<2f',width,height),4)
+            bg,bgf=builder.table(5,bg_fields)
+            builder.uoffset(pp[1],bg)
+            for slot in (0,1):
+                field=original_bg.field(slot)
+                if field:fixups.append((bgf[slot],field+b.u32(field)))
+        elif background is not None:fixups.append((pp[1],background))
         else:
             bg,_=builder.table(5,{3:(struct.pack('<2f',page['width'],page['height']),4)})
             builder.uoffset(pp[1],bg)
@@ -297,6 +357,7 @@ def rewrite_pages(data,plan):
     for page,record in zip(plan,records):
         background_source=page['source'] if page['source'] is not None else page.get('background_source')
         expected=original_records[background_source]['pdf'] if background_source is not None else None
+        if template is not None and 'pdf_rotation' in page:expected=template['pdf']
         if record['pdf']!=expected:raise NativeWriteError('页面底图写入校验失败')
     if copied_locks or copied_layers:
         from formats.ne_native import build_bundle

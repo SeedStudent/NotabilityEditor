@@ -18,7 +18,7 @@ import uuid
 import warnings
 import zipfile
 
-VERSION = '0.8.0-Beta'
+VERSION = '0.8.1-Beta'
 ROOT = Path(__file__).resolve().parents[1]
 try:
     _APPLICATION_SOURCES = frozenset(json.loads((ROOT/'assets'/'diagnostic_sources.json').read_text('utf8')))
@@ -808,7 +808,12 @@ def install(directory=None, *, qt=True):
     try:
         _service.directory.mkdir(parents=True, exist_ok=True)
         _crash_handle = (_service.directory / (_service.prefix+'.crash')).open('xb')
-        faulthandler.enable(file=_crash_handle, all_threads=True)
+        # A Windows UIAutomation COM exception can enter the native handler
+        # without a usable Python frame on another thread. Walking every
+        # thread in that context caused PyCode_Addr2Line(NULL) in Python 3.11.
+        # Keep current-thread crash capture; explicit developer snapshots
+        # still use sys._current_frames() outside the exception handler.
+        faulthandler.enable(file=_crash_handle, all_threads=sys.platform != 'win32')
     except (OSError, RuntimeError):
         emit('crash_capture_unavailable', critical=True)
     for owner, name, hook in ((sys,'excepthook',_uncaught), (threading,'excepthook',_thread_uncaught),

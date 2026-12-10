@@ -13,8 +13,8 @@ from core.ne_version import ensure_registration_allowed
 from core.ne_identity import LEGACY_DISPLAY_NAMES
 from platform_integration.ne_paths import data_directory, install_directory
 
-# Release channel: relese. This is the v19 definition release.
-VERSION = '0.8.0-Beta'
+# Release channel: relese.
+VERSION = '0.8.1-Beta'
 COMPATIBILITY_REVISION = '2026-10-29'
 UNINSTALL_KEY = r'Software\Microsoft\Windows\CurrentVersion\Uninstall\NotabilityEditor'
 MARKER = 'installation.json'

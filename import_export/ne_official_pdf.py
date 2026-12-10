@@ -10,7 +10,7 @@ import time
 import uuid
 from zipfile import ZipFile, ZIP_DEFLATED, ZIP_STORED
 
-import fitz
+import pymupdf as fitz
 import formats.ne_ntb as ntb
 from core.ne_page_geometry import page_size, pdf_page_size, thumbnail_scale
 from core.ne_titles import effective_title, validate_note_title
@@ -134,7 +134,7 @@ def _replace_template(pdf_bytes, pages, title, *, allow_single_page=False,
 
 
 def pdf_to_official_template_ntb(source, target, progress=lambda _:None,
-                                 cancelled=lambda:False):
+                                 cancelled=lambda:False, *, reusable_background=False):
     """Import up to 5000 pages using independent official PDF page events."""
     from import_export.ne_pdfimport import PdfImportCancelled
     if cancelled():raise PdfImportCancelled()
@@ -198,6 +198,9 @@ def pdf_to_official_template_ntb(source, target, progress=lambda _:None,
             if field and b.valid(field,8):
                 struct.pack_into('<2f',data,field,*sizes[0])
     bundle=bytes(data)
+    if reusable_background:
+        from formats.ne_template_pdf import set_imported_pdf_template
+        bundle=set_imported_pdf_template(bundle)
     progress(55)
     target.parent.mkdir(parents=True,exist_ok=True)
     fd,tmp=tempfile.mkstemp(prefix='.nv-official-template-',suffix='.ntb',dir=target.parent)

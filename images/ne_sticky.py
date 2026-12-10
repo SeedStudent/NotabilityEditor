@@ -55,7 +55,7 @@ def validate(style):
         if not isinstance(meta,dict) or not {'source','rich_hash'}<=set(meta) or set(meta)-{'source','rich_hash','html','blocks'} or not isinstance(meta['source'],str) or len(meta['source'])>60000 or not isinstance(meta['rich_hash'],str) or not re.fullmatch(r'[0-9a-f]{64}',meta['rich_hash']):raise ValueError('Markdown 源码无效')
         if 'html' in meta and (not isinstance(meta['html'],str) or len(meta['html'])>2000000):raise ValueError('富文本布局过大')
         if 'blocks' in meta:
-            from images.ne_markdown import PROPERTIES
+            from images.ne_markdown_render import PROPERTIES
             if not isinstance(meta['blocks'],list) or len(meta['blocks'])>2000:raise ValueError('段落布局无效')
             for block in meta['blocks']:
                 if not isinstance(block,dict) or set(block)-set(PROPERTIES) or any(not isinstance(v,(str,int,bool,float)) or len(str(v))>200 for v in block.values()):raise ValueError('段落布局无效')
@@ -175,7 +175,7 @@ def render(style,width,height,*,include_arrows=False):
     option.setAlignment({'left':Qt.AlignmentFlag.AlignLeft,'center':Qt.AlignmentFlag.AlignHCenter,'right':Qt.AlignmentFlag.AlignRight}[style['alignment']]);doc.setDefaultTextOption(option)
     if 'rich' in style:
         from images.ne_rich_text import document
-        from images.ne_markdown import restore_document
+        from images.ne_markdown_render import restore_document
         doc=restore_document(style) or document(style)
     doc.setDefaultStyleSheet('body {color:'+style['color']+';}')
     from PyQt6.QtGui import QTextCursor,QTextCharFormat
@@ -311,9 +311,11 @@ def add(canvas,page,style=None,point=None,size=None):
     nw,nh=canvas.editPageSize(page)
     if size is None:width=min(240.,nw*.65);height=min(200.,nh*.55)
     else:width,height=size
-    width=max(48.,min(float(width),nw));height=max(36.,min(float(height),nh))
+    width=max(48.,min(float(width),10000. if getattr(canvas,'is_whiteboard',False) else nw))
+    height=max(36.,min(float(height),10000. if getattr(canvas,'is_whiteboard',False) else nh))
     x,y=point or ((nw-width)/2,(nh-height)/2)
-    x=max(0.,min(x,nw-width));y=max(0.,min(y,nh-height))
+    if not getattr(canvas,'is_whiteboard',False):
+        x=max(0.,min(x,nw-width));y=max(0.,min(y,nh-height))
     blob=render(style,width,height)
     key=canvas.edits.page_key(page) if hasattr(canvas.edits,'page_key') else page
     ident=canvas.image_layers.insert(key,blob,x,y,width,height)

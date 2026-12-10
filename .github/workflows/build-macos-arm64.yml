@@ -39,7 +39,7 @@ jobs:
         run: |
           tag="private-macos-v18-${GITHUB_RUN_ID}"
           gh release create "$tag" --repo "$GITHUB_REPOSITORY" --draft \
-            --title "NotabilityEditor 0.8.0-Beta private macOS build ${GITHUB_RUN_ID}" \
+            --title "NotabilityEditor 0.8.1-Beta private macOS build ${GITHUB_RUN_ID}" \
             --notes "Temporary private build for local artifact verification."
           gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber \
             dist-macos/*.dmg \

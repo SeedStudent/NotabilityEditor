@@ -19,9 +19,10 @@ from pathlib import Path
 from zipfile import ZipFile
 import math
 
-import fitz
+import pymupdf as fitz
 
 import formats.ne_ntb as ntb
+from formats.ne_schema_version import MODERN_PAGE_VERSIONS
 from formats.ne_native import NativeWriteError
 from import_export.ne_official_pdf import _record_tables, MAX_PAGES
 
@@ -49,8 +50,8 @@ def grouped_info(archive, bundle=None):
         if bundle is None:bundle=archive.read('noteBundle')
         buf,root,events,payload,bg,pdf,asset=_record_tables(bundle)
         version=buf.u16(root.field(7)) if root.field(7) else None
-        if version!=20:
-            raise GroupedPageError('暂时只支持已验证的 NTB schema-20 官方 PDF 分组结构')
+        if version not in MODERN_PAGE_VERSIONS:
+            raise GroupedPageError('暂时只支持已适配的 NTB schema-20/22/23/24 官方 PDF 分组结构')
         kinds=[bundle[e.field(4)] for _,e in events if e.field(4)]
         if len(kinds)!=len(events) or kinds.count(3)!=1 or kinds.count(22)!=1 or not all(t in (1,3,15,22,25) for t in kinds):
             raise GroupedPageError('存在尚未验证的事件类型、图片或其他页面对象，已拒绝修改')

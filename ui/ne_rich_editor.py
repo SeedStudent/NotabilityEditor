@@ -4,8 +4,13 @@ from pathlib import Path
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import (QTextCursor,QTextCharFormat,QTextBlockFormat,QTextListFormat,QTextTableFormat,QTextFormat,QTextDocumentFragment,QFont,QColor,QBrush)
 from PyQt6.QtWidgets import (QApplication,QDialog,QVBoxLayout,QMenuBar,QTabWidget,QDialogButtonBox,QMessageBox,QFileDialog,QColorDialog,QLabel,QInputDialog)
-from images import ne_rich_text as rich, ne_sticky as notes, ne_markdown as md
+from images import ne_rich_text as rich, ne_sticky as notes, ne_markdown_render as md, ne_markdown_codec as codec
 from ui.ne_markdown_edit import MarkdownTextEdit,SourceEdit,MarkdownHighlighter
+from ui.ne_rich_shortcut_data import default_editor_bindings
+from ui.ne_rich_shortcuts import RichEditorShortcutManager, show_editor_shortcuts
+
+DEFAULT_EDITOR_SHORTCUTS=default_editor_bindings()
+MODE_SHORTCUT=DEFAULT_EDITOR_SHORTCUTS['source_mode']
 
 class RichEditor(QDialog):
     def __init__(self,canvas):
@@ -18,8 +23,8 @@ class RichEditor(QDialog):
         self.source=SourceEdit(); self.source.setAccessibleName('Markdown 源代码编辑器'); self.source.setFont(QFont('Consolas',12))
         self.highlighter=MarkdownHighlighter(self.source.document())
         self.tabs=QTabWidget(); self.tabs.addTab(self.editor,'普通模式'); self.tabs.addTab(self.source,'源代码模式'); layout.addWidget(self.tabs)
-        self.hint=QLabel('输入 Markdown 即时排版；Ctrl+/ 切换模式。应用后可在画布撤销。'); self.hint.setWordWrap(True); layout.addWidget(self.hint)
-        self._switching=False; self._mode=0
+        self.hint=QLabel('输入 Markdown 即时排版；'+MODE_SHORTCUT+' 切换模式。有损格式会阻止应用，请先导出 Markdown 保留原稿。'); self.hint.setWordWrap(True); layout.addWidget(self.hint)
+        self._switching=False; self._mode=0; self.shortcut_actions={}
         source_backed=rich.source_document(self.doc)
         self._source_snapshot=self.style.get('markdown',{}).get('source') if source_backed else None
         self._rendered_snapshot=md.snapshot(self.doc) if source_backed else None
@@ -36,51 +41,92 @@ class RichEditor(QDialog):
 
     def active(self): return self.source if self._mode else self.editor
     def raw_mode(self): return rich.source_document(self.editor.document())
+    def format_document(self):
+        """Map the visible selection before applying a Qt character format.
+
+        Wrapping selected text inside existing Markdown markers can produce
+        ****text****, or leave an outer tag after clearing the selection.
+        Character formatting acts on the rendered document instead.
+        """
+        if not self.raw_mode():return True
+        old=self.editor.document(); selection=self.editor.textCursor()
+        blocks=rich.extract(old,self.style)
+        style=dict(self.style,rich=blocks,text=rich.plain(blocks))
+        style['markdown']=md.metadata(old,self.style,self.current_source())
+        document=md.restore_document(style)
+        if document is None:
+            self.hint.setText('当前选区无法映射到排版内容，请切换到源代码模式调整。');return False
+        def position(value):
+            block=old.findBlock(value);target=document.findBlockByNumber(block.blockNumber())
+            if not target.isValid():raise ValueError('选区段落不匹配')
+            offset=value-block.position();text=block.text()
+            if block.userState()>0 and block.userState()&rich.RAW_STATE:
+                # QTextCursor positions are UTF-16; tokenizer positions are Python indices.
+                limit=len(text.encode('utf-16-le')[:offset*2].decode('utf-16-le','ignore'))
+                visible=''.join(text[start:min(start+length,limit)] for start,length,_,marker in rich.scan_inline(text) if not marker and start<limit)
+                offset=codec.utf16(html.unescape(visible))
+            return target.position()+min(offset,target.length()-1)
+        try:anchor,point=position(selection.anchor()),position(selection.position())
+        except ValueError as exc:self.hint.setText(str(exc));return False
+        document.setParent(self.editor);self.editor.setDocument(document);self.doc=document
+        self.editor.reset_highlighter();cursor=QTextCursor(document);cursor.setPosition(anchor);cursor.setPosition(point,QTextCursor.MoveMode.KeepAnchor);self.editor.setTextCursor(cursor)
+        self._source_snapshot=None;self._rendered_snapshot=None
+        return True
     def write_raw(self,left,right=None,placeholder=''):
         right=left if right is None else right
         c=self.editor.textCursor(); text=c.selectedText().replace('\u2029','\n')
         c.beginEditBlock(); start=c.selectionStart()
         if text:
-            c.insertText(left+text+right); c.setPosition(start+md.utf16(left)); c.setPosition(start+md.utf16(left+text),QTextCursor.MoveMode.KeepAnchor)
+            c.insertText(left+text+right); c.setPosition(start+codec.utf16(left)); c.setPosition(start+codec.utf16(left+text),QTextCursor.MoveMode.KeepAnchor)
         elif placeholder:
-            c.insertText(left+placeholder+right); c.setPosition(start+md.utf16(left)); c.setPosition(start+md.utf16(left+placeholder),QTextCursor.MoveMode.KeepAnchor)
+            c.insertText(left+placeholder+right); c.setPosition(start+codec.utf16(left)); c.setPosition(start+codec.utf16(left+placeholder),QTextCursor.MoveMode.KeepAnchor)
         else:
-            c.insertText(left+right); c.setPosition(start+md.utf16(left))
+            c.insertText(left+right); c.setPosition(start+codec.utf16(left))
         c.endEditBlock(); self.editor.setTextCursor(c); self.editor.setFocus(); self.editor.ensure_raw()
     def install_menus(self):
-        def add(menu,label,callback,key=None):
+        def add(menu,label,callback,key=None,action_id=None):
             a=menu.addAction(label); a.triggered.connect(lambda checked=False:callback())
-            if key:a.setShortcut(key); a.setShortcutContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            if action_id:
+                self.shortcut_actions[action_id]=a
+            if key:
+                a.setShortcut(key); a.setShortcutContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
             return a
         edit=self.menu.addMenu('编辑(&E)')
-        for label,name,key in [('撤销','undo','Ctrl+Z'),('重做','redo','Ctrl+Shift+Z'),('剪切','cut','Ctrl+X'),('复制','copy','Ctrl+C'),('粘贴','paste','Ctrl+V'),('全选','selectAll','Ctrl+A')]:
-            add(edit,label,lambda n=name:getattr(self.active(),n)(),key)
+        for label,name,action_id in [('撤销','undo','undo'),('重做','redo','redo'),('剪切','cut','cut'),('复制','copy','copy'),('粘贴','paste','paste'),('全选','selectAll','select_all')]:
+            add(edit,label,lambda n=name:getattr(self.active(),n)(),DEFAULT_EDITOR_SHORTCUTS[action_id],action_id)
+        edit.addSeparator(); add(edit,'自定义便签编辑器快捷键…',self.configure_shortcuts)
         para=self.menu.addMenu('段落(&P)')
-        for level,name in enumerate(('段落','一级标题','二级标题','三级标题','四级标题','五级标题','六级标题')):add(para,name,lambda n=level:self.heading(n),'Ctrl+'+str(level))
-        para.addSeparator(); add(para,'提升标题级别',lambda:self.change_heading(-1),'Ctrl+='); add(para,'降低标题级别',lambda:self.change_heading(1),'Ctrl+-')
-        table=para.addMenu('表格'); add(table,'插入表格…',self.insert_table)
-        for op,label in [('row','在下方插入行'),('column','在右侧插入列'),('delete_row','删除当前行'),('delete_column','删除当前列')]:add(table,label,lambda o=op:self.table_change(o))
-        add(para,'代码块',lambda:self.block_style('code'),'Ctrl+Shift+K'); add(para,'引用',lambda:self.block_style('quote'),'Ctrl+Shift+Q'); para.addSeparator()
-        add(para,'有序列表',lambda:self.listing(QTextListFormat.Style.ListDecimal),'Ctrl+Shift+[')
-        add(para,'无序列表',lambda:self.listing(QTextListFormat.Style.ListDisc),'Ctrl+Shift+]')
-        add(para,'任务列表',self.task,'Ctrl+Shift+X'); add(para,'切换任务完成状态',lambda:self.task(True)); add(para,'取消列表',lambda:self.listing(None))
-        add(para,'增加列表缩进',lambda:self.indent(1)); add(para,'减少列表缩进',lambda:self.indent(-1)); para.addSeparator()
-        add(para,'在上方插入段落',lambda:self.insert_paragraph(True)); add(para,'在下方插入段落',lambda:self.insert_paragraph(False)); add(para,'水平分割线',self.rule)
+        for level,name,action_id in zip(range(7),('段落','一级标题','二级标题','三级标题','四级标题','五级标题','六级标题'),('paragraph','heading_1','heading_2','heading_3','heading_4','heading_5','heading_6')):
+            add(para,name,lambda n=level:self.heading(n),DEFAULT_EDITOR_SHORTCUTS[action_id],action_id)
+        para.addSeparator(); add(para,'提升标题级别',lambda:self.change_heading(-1),DEFAULT_EDITOR_SHORTCUTS['heading_up'],'heading_up'); add(para,'降低标题级别',lambda:self.change_heading(1),DEFAULT_EDITOR_SHORTCUTS['heading_down'],'heading_down')
+        # Table and rule creation are hidden until the native bridge preserves them.
+        # Code, quotes and ordered lists are supported; preflight checks lossy details.
+        add(para,'代码块',lambda:self.block_style('code'),DEFAULT_EDITOR_SHORTCUTS['code_block'],'code_block'); add(para,'引用',lambda:self.block_style('quote'),DEFAULT_EDITOR_SHORTCUTS['quote'],'quote'); para.addSeparator()
+        add(para,'有序列表',lambda:self.listing(QTextListFormat.Style.ListDecimal),DEFAULT_EDITOR_SHORTCUTS['ordered_list'],'ordered_list')
+        add(para,'无序列表',lambda:self.listing(QTextListFormat.Style.ListDisc),DEFAULT_EDITOR_SHORTCUTS['unordered_list'],'unordered_list')
+        add(para,'任务列表',self.task,DEFAULT_EDITOR_SHORTCUTS['task_list'],'task_list'); add(para,'切换任务完成状态',lambda:self.task(True)); add(para,'取消列表',lambda:self.listing(None),DEFAULT_EDITOR_SHORTCUTS['clear_list'],'clear_list')
+        add(para,'增加列表缩进',lambda:self.indent(1),DEFAULT_EDITOR_SHORTCUTS['indent'],'indent'); add(para,'减少列表缩进',lambda:self.indent(-1),DEFAULT_EDITOR_SHORTCUTS['outdent'],'outdent'); para.addSeparator()
+        add(para,'在上方插入段落',lambda:self.insert_paragraph(True)); add(para,'在下方插入段落',lambda:self.insert_paragraph(False))
         align=para.addMenu('对齐')
         for name,value in [('左对齐',Qt.AlignmentFlag.AlignLeft),('居中',Qt.AlignmentFlag.AlignHCenter),('右对齐',Qt.AlignmentFlag.AlignRight)]:add(align,name,lambda v=value:self.align(v))
         fmt=self.menu.addMenu('格式(&O)')
-        for key,name,shortcut in [('bold','加粗','Ctrl+B'),('italic','斜体','Ctrl+I'),('underline','下划线','Ctrl+U'),('code','行内代码','Ctrl+Shift+`'),('strike','删除线','Alt+Shift+5'),('highlight','高亮','Ctrl+Shift+H'),('sup','上标',None),('sub','下标',None)]:add(fmt,name,lambda k=key:self.toggle(k),shortcut)
-        fmt.addSeparator(); add(fmt,'超链接…',self.link,'Ctrl+K'); add(fmt,'移除超链接',self.unlink)
+        for key,name,action_id,shortcut in [('bold','加粗','bold','Ctrl+B'),('italic','斜体','italic','Ctrl+I'),('underline','下划线','underline','Ctrl+U'),('code','行内代码','inline_code','Ctrl+E'),('strike','删除线','strike','Alt+S'),('highlight','高亮','highlight','Ctrl+H'),('sup','上标','superscript','Alt+R'),('sub','下标','subscript','Alt+T')]:add(fmt,name,lambda k=key:self.toggle(k),DEFAULT_EDITOR_SHORTCUTS[action_id],action_id)
+        fmt.addSeparator(); add(fmt,'超链接…',self.link,DEFAULT_EDITOR_SHORTCUTS['link'],'link'); add(fmt,'移除超链接',self.unlink)
         fmt.addSeparator(); add(fmt,'文字颜色…',lambda:self.color(False)); add(fmt,'高亮颜色…',lambda:self.color(True))
         size=fmt.addMenu('字号')
         for n in (12,14,16,18,24,30,36,48,72):add(size,str(n),lambda v=n:self.size(v))
-        add(fmt,'清除选中样式',self.clear_format,'Ctrl+\\')
-        view=self.menu.addMenu('视图(&V)'); self.source_action=add(view,'源代码模式',lambda:self.tabs.setCurrentIndex(0 if self._mode else 1),'Ctrl+/'); self.source_action.setCheckable(True)
+        add(fmt,'清除选中样式',self.clear_format,DEFAULT_EDITOR_SHORTCUTS['clear_format'],'clear_format')
+        view=self.menu.addMenu('视图(&V)'); self.source_action=add(view,'源代码模式',lambda:self.tabs.setCurrentIndex(0 if self._mode else 1),MODE_SHORTCUT,'source_mode'); self.source_action.setCheckable(True)
         files=self.menu.addMenu('Markdown'); add(files,'导入 Markdown…',self.import_file); add(files,'导出 Markdown…',self.export_file)
+        self.editor_shortcut_manager=RichEditorShortcutManager(self)
+        self.editor_shortcut_manager.apply()
+
+    def configure_shortcuts(self):
+        show_editor_shortcuts(self,self.editor_shortcut_manager)
 
     def wrap(self,left,right=None,placeholder='文字'):
         right=left if right is None else right; c=self.source.textCursor(); text=c.selectedText().replace('\u2029','\n') or placeholder
-        c.beginEditBlock(); start=c.selectionStart(); c.insertText(left+text+right); c.setPosition(start+md.utf16(left)); c.setPosition(start+md.utf16(left+text),QTextCursor.MoveMode.KeepAnchor); c.endEditBlock(); self.source.setTextCursor(c); self.source.setFocus()
+        c.beginEditBlock(); start=c.selectionStart(); c.insertText(left+text+right); c.setPosition(start+codec.utf16(left)); c.setPosition(start+codec.utf16(left+text),QTextCursor.MoveMode.KeepAnchor); c.endEditBlock(); self.source.setTextCursor(c); self.source.setFocus()
     def source_lines(self,transform):
         c=self.source.textCursor(); start,end=c.selectionStart(),c.selectionEnd(); c.setPosition(start); c.movePosition(QTextCursor.MoveOperation.StartOfBlock)
         c.setPosition(end,QTextCursor.MoveMode.KeepAnchor); c.movePosition(QTextCursor.MoveOperation.EndOfBlock,QTextCursor.MoveMode.KeepAnchor)
@@ -93,7 +139,7 @@ class RichEditor(QDialog):
     def toggle(self,key):
         marks={'bold':('**','**'),'italic':('*','*'),'underline':('<u>','</u>'),'strike':('~~','~~'),'highlight':('==','=='),'code':('`','`'),'sup':('<sup>','</sup>'),'sub':('<sub>','</sub>')}
         if self._mode:self.wrap(*marks[key]); return
-        if self.raw_mode():self.write_raw(*marks[key]); return
+        if not self.format_document():return
         old=self.editor.currentCharFormat(); f=QTextCharFormat()
         if key=='bold':f.setFontWeight(QFont.Weight.Normal if old.fontWeight()>=QFont.Weight.Bold else QFont.Weight.Bold)
         elif key=='italic':f.setFontItalic(not old.fontItalic())
@@ -109,7 +155,7 @@ class RichEditor(QDialog):
         self.merge(f)
     def size(self,n):
         if self._mode:self.wrap(f'<span style="font-size:{n*72/96:g}pt">','</span>'); return
-        if self.raw_mode():self.write_raw(f'<span style="font-size:{n*72/96:g}pt">','</span>'); return
+        if not self.format_document():return
         f=QTextCharFormat(); f.setFontPointSize(n*72/96); self.merge(f)
     def heading(self,n):
         if self._mode:self.source_lines(lambda line:('#'*n+' ' if n else '')+re.sub(r'^#{1,6}\s+','',line)); return
@@ -148,7 +194,7 @@ class RichEditor(QDialog):
     def indent(self,delta):
         if self._mode:self.source_lines(lambda line:'  '+line if delta>0 else re.sub(r'^ {1,2}','',line)); return
         listing=self.editor.textCursor().currentList()
-        if listing:f=listing.format(); f.setIndent(max(1,min(8,f.indent()+delta))); listing.setFormat(f)
+        if listing:f=listing.format(); f.setIndent(max(1,min(7,f.indent()+delta))); listing.setFormat(f)
     def block_style(self,kind):
         if self._mode:
             if kind=='code':self.wrap('```\n','\n```','代码')
@@ -200,18 +246,14 @@ class RichEditor(QDialog):
         url,ok=QInputDialog.getText(self,'超链接','链接地址',text='https://')
         if not ok or not url.strip():return
         if self._mode:self.wrap('<a href="'+html.escape(url.strip(),quote=True)+'">','</a>','链接文字'); return
-        if self.raw_mode():self.write_raw('<a href="'+html.escape(url.strip(),quote=True)+'">','</a>'); return
-        c=self.editor.textCursor(); f=QTextCharFormat(); f.setAnchor(True); f.setAnchorHref(url.strip()); f.setFontUnderline(True); f.setForeground(QColor('#2563eb'))
+        if not self.format_document():return
+        c=self.editor.textCursor(); f=QTextCharFormat(); f.setAnchor(True); f.setAnchorHref(url.strip()); f.setFontUnderline(True)
         if c.hasSelection():c.mergeCharFormat(f)
-        else:c.insertText(url.strip(),f)
+        else:f.setForeground(QColor('#2563eb'));c.insertText(url.strip(),f)
         self.editor.setFocus()
     def unlink(self):
         if self._mode:self.hint.setText('删除源码中的链接地址与 <a> 标签即可保留文字。'); return
-        if self.raw_mode():
-            c=self.editor.textCursor()
-            if c.hasSelection():
-                text=c.selectedText().replace('\u2029','\n'); c.insertText(re.sub(r'<a\b[^>]*>|</a>','',text)); self.editor.setFocus()
-            return
+        if not self.format_document():return
         f=QTextCharFormat(); f.setAnchor(False); f.setAnchorHref(''); self.merge(f)
     def clear_format(self):
         if self._mode:
@@ -220,19 +262,13 @@ class RichEditor(QDialog):
                 try:c.insertText(md.parse(c.selectedText().replace('\u2029','\n'),self.style).toPlainText())
                 except ValueError as exc:self.hint.setText(str(exc))
             return
-        if self.raw_mode():
-            c=self.editor.textCursor()
-            if c.hasSelection():
-                text=c.selectedText().replace('\u2029','\n')
-                text=re.sub(r'\*\*|~~|==|<u>|</u>|<sup>|</sup>|<sub>|</sub>|<span\b[^>]*>|</span>|<a\b[^>]*>|</a>|`|(?<!\*)\*(?!\*)','',text)
-                c.insertText(text); self.editor.setFocus()
-            return
+        if not self.format_document():return
         self.editor.textCursor().setCharFormat(rich.char_format(rich.base_run(self.style))); self.editor.setFocus()
     def color(self,highlight):
         color=QColorDialog.getColor(QColor('#fff176' if highlight else self.style['color']),self,'高亮颜色' if highlight else '文字颜色')
         if not color.isValid():return
         if self._mode:self.wrap('<span style="'+('background-color:' if highlight else 'color:')+color.name()+'">','</span>'); return
-        if self.raw_mode():self.write_raw('<span style="'+('background-color:' if highlight else 'color:')+color.name()+'">','</span>'); return
+        if not self.format_document():return
         f=QTextCharFormat(); f.setBackground(color) if highlight else f.setForeground(color); self.merge(f)
     def replace_source(self,text):
         if self.source.toPlainText()==text:return
@@ -253,17 +289,17 @@ class RichEditor(QDialog):
             if index==1:
                 current=md.snapshot(self.editor.document()); c=self.editor.textCursor(); self._normal_cursor=(c.position(),c.anchor()); self._normal_scroll=self.editor.verticalScrollBar().value()
                 if self._rendered_snapshot!=current:
-                    source=rich.source_for(self.style,self.editor.document()) if self._rendered_snapshot is None else md.serialize(self.editor.document(),self.style)
+                    source=rich.source_for(self.style,self.editor.document()) if self._rendered_snapshot is None else codec.serialize(self.editor.document(),self.style)
                     self.replace_source(source); self._source_snapshot=source; self._rendered_snapshot=current
                 self._mode=1; self.source.setFocus(); self.hint.setText('编辑 Markdown 源代码；切回普通模式或点击应用时渲染。')
             elif not self._render_source():self.tabs.setCurrentIndex(1)
-            else:self._mode=0; self.editor.setFocus(); self.hint.setText('输入 Markdown 即时排版；Ctrl+/ 切换模式。')
+            else:self._mode=0; self.editor.setFocus(); self.hint.setText('输入 Markdown 即时排版；'+MODE_SHORTCUT+' 切换模式。')
             self.source_action.setChecked(bool(self._mode))
         finally:self._switching=False
     def convert(self):self.tabs.setCurrentIndex(0)
     def current_source(self):
         if self._source_snapshot is not None and self._rendered_snapshot==md.snapshot(self.editor.document()):return self._source_snapshot
-        return rich.source_for(self.style,self.editor.document()) if self._rendered_snapshot is None else md.serialize(self.editor.document(),self.style)
+        return rich.source_for(self.style,self.editor.document()) if self._rendered_snapshot is None else codec.serialize(self.editor.document(),self.style)
     def import_file(self):
         path,_=QFileDialog.getOpenFileName(self,'导入 Markdown','','Markdown (*.md *.markdown);;文本 (*.txt)')
         if not path:return
@@ -290,6 +326,8 @@ class RichEditor(QDialog):
         try:
             blocks=rich.extract(self.editor.document(),self.style); style=dict(self.style,rich=blocks,text=rich.plain(blocks))
             style['markdown']=md.metadata(self.editor.document(),self.style,self.current_source()); notes.validate(style)
+            from images.ne_markdown_compat import require_compatible
+            require_compatible(style)
             height=self.item['height']; maximum=self.canvas.editPageSize(self.canvas.selected_image[0])[1]-self.item['y']
             while True:
                 try:blob=notes.render(style,self.item['width'],height); break

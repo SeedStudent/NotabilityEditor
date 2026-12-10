@@ -18,6 +18,7 @@ GITEE_API_URL = f'https://gitee.com/api/v5/repos/{GITEE_REPOSITORY}/releases'
 PAGE_SIZE = 100
 MAX_PAGES = 10
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+NO_RELEASE_NOTES = '该版本未提供更新说明。'
 
 
 @dataclass(frozen=True)
@@ -31,6 +32,9 @@ class Release:
     source: str = 'github'
     checked_sources: tuple = ()
     unavailable_sources: tuple = ()
+    title: str = ''
+    published_at: str = ''
+    notes_format: str = 'markdown'
 
 
 def release_page(data, provider='github'):
@@ -58,8 +62,13 @@ def release_page(data, provider='github'):
         base = GITEE_RELEASES_URL if provider == 'gitee' else RELEASES_URL
         url = base + '/tag/' + quote(tag, safe='')
         notes = value.get('body')
-        notes = notes[:30000] if isinstance(notes, str) and notes.strip() else '该版本未提供更新说明。'
-        releases.append(Release(version, key, url, notes, bool(value.get('prerelease')), source=provider))
+        notes = notes[:30000] if isinstance(notes, str) and notes.strip() else NO_RELEASE_NOTES
+        title = value.get('name')
+        published = value.get('published_at')
+        releases.append(Release(
+            version, key, url, notes, bool(value.get('prerelease')), source=provider,
+            title=title[:200] if isinstance(title, str) else '',
+            published_at=published[:40] if isinstance(published, str) else ''))
     return releases
 
 
@@ -94,7 +103,16 @@ def release_feed(data):
                     or not parsed.path.startswith(prefix) or parsed.query or parsed.fragment):
                 continue
             tag = unquote(parsed.path[len(prefix):])
-            releases.extend(replace(release, complete=False)
+            content = entry.find(atom + 'content')
+            if content is None:
+                content = entry.find(atom + 'summary')
+            notes = ''.join(content.itertext()) if content is not None else ''
+            notes_format = 'html' if content is not None and content.get('type') == 'html' else 'text'
+            releases.extend(replace(
+                                release, complete=False, notes=notes[:30000] if notes.strip() else NO_RELEASE_NOTES,
+                                notes_format=notes_format, title=entry.findtext(atom + 'title', '')[:200],
+                                published_at=entry.findtext(atom + 'published',
+                                    entry.findtext(atom + 'updated', ''))[:40])
                             for release in release_page(json.dumps([{'tag_name': tag}])))
             break
     next_page = None

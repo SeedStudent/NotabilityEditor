@@ -7,6 +7,11 @@ from PyQt6.QtGui import QColor,QPen,QPainterPath,QPolygonF,QTransform
 from editing.ne_smart_selection import InkSelectionIndex
 from editing.ne_selection_resize import SelectionResizeMixin,scaled_rect,scale_region
 
+SELECTION_SHAPES=('lasso','rectangle','freehand')
+
+def default_selection_mode(shape):
+    return 'contained' if shape=='lasso' else 'exact'
+
 def stroke_touches_rect(stroke,rect,smooth=True):
     """Select entire strokes by their displayed outline, including filled ink."""
     radius=0 if stroke.outline is not None else stroke.width/2
@@ -23,6 +28,10 @@ def whole_stroke_indices(strokes,indices):
 
 
 class SelectionMixin(SelectionResizeMixin):
+    def pageLeft(self,page):
+        """Paper default; whiteboards override the native-to-screen origin."""
+        return (self.width()-self.draw_sizes[page][0])/2
+
     def initSelection(self):
         self.selection_page=None;self.selected_indices=set();self.selection_drag=None
         self.selection_mode='exact';self.selection_shape='rectangle'
@@ -41,8 +50,9 @@ class SelectionMixin(SelectionResizeMixin):
             if mode not in ('ai','smart','exact','contained'):raise ValueError('未知笔迹选取模式')
             self.selection_mode=mode
         if shape is not None:
-            if shape not in ('rectangle','lasso'):raise ValueError('未知选区形状')
+            if shape not in SELECTION_SHAPES:raise ValueError('未知选区形状')
             self.selection_shape=shape
+            if mode is None:self.selection_mode=default_selection_mode(shape)
         if pen is not None:self.selection_pen=bool(pen)
         if highlighter is not None:self.selection_highlighter=bool(highlighter)
         self.update()
@@ -134,7 +144,11 @@ class SelectionMixin(SelectionResizeMixin):
             target,point=hit;nw,nh=self.editPageSize(target);bounds=drag['bounds']
             if target!=page and (bounds.width()>nw or bounds.height()>nh):return
             dx=point[0]-drag['start'][0];dy=point[1]-drag['start'][1]
-            if target==page:
+            if getattr(self,'is_whiteboard',False):
+                limit=self.COORDINATE_LIMIT
+                dx=max(-limit-bounds.left(),min(limit-bounds.right(),dx))
+                dy=max(-limit-bounds.top(),min(limit-bounds.bottom(),dy))
+            elif target==page:
                 dx=max(min(0.,-bounds.left()),min(max(0.,nw-bounds.right()),dx))
                 dy=max(min(0.,-bounds.top()),min(max(0.,nh-bounds.bottom()),dy))
             else:
@@ -143,14 +157,16 @@ class SelectionMixin(SelectionResizeMixin):
             drag.update(target=target,last=point,dx=dx,dy=dy)
             self.update();return
         w,h=self.draw_sizes[page];nw,nh=self.editPageSize(page)
-        left=(self.width()-w)/2
+        left=self.pageLeft(page)
         # The selection box stays on its source page; selected ink may move.
         point=(max(0.,min(nw,(position.x()-left)*nw/w)),max(0.,min(nh,(position.y()-self.pageTop(page))*nh/h)))
+        if getattr(self,'is_whiteboard',False):
+            point=((position.x()-left)*nw/w,(position.y()-self.pageTop(page))*nh/h)
         drag['last']=point
         if math.dist(point,drag['points'][-1])>=self.editPageSize(page)[0]/self.draw_sizes[page][0]:
             drag['points'].append(point)
             if len(drag['points'])>4096:drag['points']=drag['points'][::2]+[point]
-        if drag['shape']=='lasso':
+        if drag['shape'] in ('lasso','freehand'):
             # Input never waits for an outline intersection scan. Qt coalesces
             # painting independently; the latest trajectory is visible now.
             if not self._selection_preview_timer.isActive():self._selection_preview_timer.start()
@@ -168,19 +184,22 @@ class SelectionMixin(SelectionResizeMixin):
             drag['preview_indices']=indices
             self.selectionChanged.emit(len(indices));self.update()
 
-    def _lassoPoints(self,drag):
-        points=drag['points']+[drag['last']]
+    def _pathPoints(self,drag):
+        points=list(drag['points'])
+        if points[-1]!=drag['last']:points.append(drag['last'])
         scale=self.draw_sizes[drag['page']][0]/self.editPageSize(drag['page'])[0]
         length=sum(math.dist(p,q) for p,q in zip(points,points[1:]))
-        closed=length*scale>24 and math.dist(points[0],points[-1])*scale<=8
+        closed=(drag['shape']=='lasso' and length*scale>24
+                and math.dist(points[0],points[-1])*scale<=8)
         if closed:points=points[:-1]+[points[0]]
         return points,length,closed
 
     def _selectionRegion(self,drag):
         a,b=drag['start'],drag['last'];region=QPainterPath()
         click_tol=2*self.editPageSize(drag['page'])[0]/self.draw_sizes[drag['page']][0]
-        if drag['shape']=='lasso':
-            points,length,_=self._lassoPoints(drag)
+        region.setFillRule(Qt.FillRule.WindingFill)
+        if drag['shape'] in ('lasso','freehand'):
+            points,length,_=self._pathPoints(drag)
             clicked=length<=click_tol
             if not clicked and len(points)>=3:
                 region.addPolygon(QPolygonF([QPointF(*p) for p in points]));region.closeSubpath()
@@ -196,18 +215,20 @@ class SelectionMixin(SelectionResizeMixin):
         page=drag['page'];strokes=self.edits.state(page)[0]
         if 'index' not in drag:drag['index']=InkSelectionIndex(strokes)
         region,clicked=self._selectionRegion(drag);rect=region.boundingRect()
+        mode=drag['mode']
         smooth=self.ink_smoothing
         def outline(s):return s.selection_outline if smooth else s.linear_selection_outline
         def touches(s,rect):
             return self.selectionIncludes(s) and stroke_touches_rect(s,rect,smooth) and region.intersects(outline(s))
         if clicked:
-            chosen=next((i for i in range(len(strokes)-1,-1,-1) if touches(strokes[i],rect)),None)
+            chosen=next((i for i in sorted(drag['index'].candidates(rect),reverse=True)
+                         if touches(strokes[i],rect)),None)
             indices={chosen} if chosen is not None else set()
-            if chosen is not None and drag['mode'] in ('smart','ai'):
+            if chosen is not None and mode in ('smart','ai'):
                 for members,_ in drag['index'].groups(drag['index'].character_size(rect)):
                     if chosen in members:indices.update(members);break
         else:
-            mode='smart' if drag['mode']=='ai' else drag['mode']
+            if mode=='ai':mode='smart'
             indices=drag['index'].select(rect,mode,touches,outline,region)
         if final and drag['mode']=='ai' and indices:
             try:
@@ -220,7 +241,15 @@ class SelectionMixin(SelectionResizeMixin):
                 self.local_ai_status='本地 AI 不可用，已使用几何补全'
             window=self.window()
             if hasattr(window,'statusBar'):window.statusBar().showMessage(self.local_ai_status,5000)
-        indices=whole_stroke_indices(strokes,{i for i in indices if self.selectionIncludes(strokes[i])})
+        indices={i for i in indices if self.selectionIncludes(strokes[i])}
+        if mode=='contained' and not clicked:
+            # A native event can have several surviving subpaths. Containment
+            # applies to the whole event, including pieces outside the region.
+            incomplete={s.source_id for i,s in enumerate(strokes)
+                        if i not in indices and s.source_id is not None}
+            indices={i for i in indices if strokes[i].source_id not in incomplete}
+        else:
+            indices=whole_stroke_indices(strokes,indices)
         base=drag.get('base_indices',set())
         return base-indices if drag.get('subtract') else base|indices
 
@@ -242,7 +271,7 @@ class SelectionMixin(SelectionResizeMixin):
             self.selected_indices=self._querySelection(drag,final=True)
             region,clicked=self._selectionRegion(drag)
             self.selection_region=None
-            if drag['shape']=='lasso' and not clicked and self.selected_indices:
+            if drag['shape'] in ('lasso','freehand') and not clicked and self.selected_indices:
                 base=drag.get('base_region')
                 self.selection_region=(base.subtracted(region) if drag.get('subtract') else base.united(region)) if base is not None else region
         self.selectionChanged.emit(len(self.selected_indices));self.update()
@@ -262,6 +291,61 @@ class SelectionMixin(SelectionResizeMixin):
         changed=self.edits.change_selection(self.selection_page,self.selected_indices,delete=True)
         self.clearSelection()
         if changed:self.editsChanged.emit()
+
+    def copySelectedInk(self):
+        """Keep immutable ink locally; do not publish note data to the OS clipboard."""
+        if self.edit_tool!='select' or not self.show_ink or self.selection_page is None:
+            return False
+        self.finishGesture()
+        strokes=self.edits.state(self.selection_page)[0]
+        indices=tuple(i for i in sorted(self.selected_indices) if 0<=i<len(strokes))
+        if not indices:return False
+        self._ink_clipboard=tuple(strokes[i] for i in indices)
+        self._ink_clipboard_pastes=0
+        self.selectionChanged.emit(len(indices))
+        owner=self.window()
+        if hasattr(owner,'statusBar'):owner.statusBar().showMessage(f'已复制 {len(indices)} 条笔迹，可在编辑区粘贴',3500)
+        return True
+
+    def pasteSelectedInk(self):
+        """Paste to the focused canvas, retaining stable page identities and bounds."""
+        copied=getattr(self,'_ink_clipboard',())
+        if self.edit_tool!='select' or not self.show_ink or not copied:return False
+        self.finishGesture()
+        page=self.selection_page
+        if page is None:
+            area=self.visibleRegion().boundingRect()
+            page=self.pageAt(area.center().y())
+        if page is None or not 0<=page<self.page_count:return False
+        x0=min(s.bounds[0] for s in copied);y0=min(s.bounds[1] for s in copied)
+        x1=max(s.bounds[2] for s in copied);y1=max(s.bounds[3] for s in copied)
+        if getattr(self,'is_whiteboard',False):
+            low_x=low_y=-self.COORDINATE_LIMIT
+            high_x=high_y=self.COORDINATE_LIMIT
+        else:
+            low_x=low_y=0.
+            high_x,high_y=self.editPageSize(page)
+        owner=self.window()
+        if x1-x0>high_x-low_x or y1-y0>high_y-low_y:
+            if hasattr(owner,'statusBar'):owner.statusBar().showMessage('所复制笔迹超出目标范围，当前内容未修改',4500)
+            return False
+        offset=20.*(getattr(self,'_ink_clipboard_pastes',0)+1)
+        dx=max(low_x-x0,min(high_x-x1,offset))
+        dy=max(low_y-y0,min(high_y-y1,offset))
+        model=self.edits.core if hasattr(self.edits,'core') else self.edits
+        key=self.edits.page_key(page) if hasattr(self.edits,'page_key') else page
+        try:
+            indices=model.append_strokes(key,copied,dx,dy)
+        except ValueError as exc:
+            if hasattr(owner,'statusBar'):owner.statusBar().showMessage(str(exc),4500)
+            return False
+        if not indices:return False
+        self._ink_clipboard_pastes=getattr(self,'_ink_clipboard_pastes',0)+1
+        self.selection_page=page;self.selected_indices=set(indices);self.selection_region=None
+        if hasattr(self,'selected_image'):self.selected_image=None
+        self.clearCache();self.editsChanged.emit()
+        self.selectionChanged.emit(len(indices));self.update()
+        return True
 
     def selectedPreview(self,page,strokes):
         drag=self.selection_drag
@@ -310,9 +394,17 @@ class SelectionMixin(SelectionResizeMixin):
         if drag and drag['kind']=='box':
             region,clicked=self._selectionRegion(drag);rect=region.boundingRect()
             if drag['shape']=='lasso' and not clicked:
-                points,_,closed=self._lassoPoints(drag)
+                points,_,closed=self._pathPoints(drag)
                 polygon=QPolygonF([QPointF(target.left()+x*target.width()/self.editPageSize(page)[0],
                                          target.top()+y*target.height()/self.editPageSize(page)[1]) for x,y in points])
+            elif drag['shape']=='freehand' and not clicked:
+                points,_,_=self._pathPoints(drag)
+                path=QPainterPath(QPointF(target.left()+points[0][0]*target.width()/self.editPageSize(page)[0],
+                                          target.top()+points[0][1]*target.height()/self.editPageSize(page)[1]))
+                for x,y in points[1:]:
+                    path.lineTo(target.left()+x*target.width()/self.editPageSize(page)[0],
+                                target.top()+y*target.height()/self.editPageSize(page)[1])
+                polygon=path
             else:polygon=None
         else:
             polygon=None
@@ -323,7 +415,10 @@ class SelectionMixin(SelectionResizeMixin):
             if drag and drag['kind']=='move':rect.translate(drag['dx'],drag['dy'])
         nw,nh=self.editPageSize(page)
         box=QRectF(target.left()+rect.x()*target.width()/nw,target.top()+rect.y()*target.height()/nh,rect.width()*target.width()/nw,rect.height()*target.height()/nh)
-        painter.save();painter.setClipRect(target,Qt.ClipOperation.IntersectClip);painter.setRenderHint(painter.RenderHint.Antialiasing)
+        painter.save()
+        if not getattr(self,'is_whiteboard',False):
+            painter.setClipRect(target,Qt.ClipOperation.IntersectClip)
+        painter.setRenderHint(painter.RenderHint.Antialiasing)
         # Highlight the actual ink set, including completion outside a marquee.
         source=drag['page'] if drag and drag['kind']=='move' else page
         strokes=self.edits.state(source)[0]
@@ -337,11 +432,14 @@ class SelectionMixin(SelectionResizeMixin):
         painter.setPen(QPen(QColor('#52a9ff'),1.5,Qt.PenStyle.DashLine))
         painter.setBrush(QColor(82,169,255,10))
         if polygon is not None:
-            painter.drawPolygon(polygon)
-            # Start-point feedback makes deliberate closed loops easy to draw.
-            painter.setPen(QPen(QColor('#2563eb' if closed else '#52a9ff'),1.2))
-            painter.setBrush(QColor(82,169,255,70) if closed else QColor('white'))
-            painter.drawEllipse(polygon[0],5 if closed else 3,5 if closed else 3)
+            if isinstance(polygon,QPainterPath):
+                painter.setBrush(Qt.BrushStyle.NoBrush);painter.drawPath(polygon)
+            else:
+                painter.drawPolygon(polygon)
+                # Start-point feedback makes deliberate closed loops easy to draw.
+                painter.setPen(QPen(QColor('#2563eb' if closed else '#52a9ff'),1.2))
+                painter.setBrush(QColor(82,169,255,70) if closed else QColor('white'))
+                painter.drawEllipse(polygon[0],5 if closed else 3,5 if closed else 3)
         else:painter.drawRect(box)
         if not drag or drag['kind'] in ('move','resize'):
             if self.selection_region is not None:

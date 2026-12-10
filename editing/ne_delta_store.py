@@ -20,7 +20,7 @@ class DeltaStore:
             key = tuple((page, id(s.points), s.color, s.width, s.opacity,
                          s.source_id, s.tool, s.geometry_is_smoothed,
                          s.geometry_is_linear, id(s.outline), s.tape_pattern,
-                         s.smart_interpolation) for page, s in block)
+                         s.smart_interpolation, s.shape_group) for page, s in block)
             previous = self.blocks.get(key)
             if previous is not None:
                 digest = previous[1]

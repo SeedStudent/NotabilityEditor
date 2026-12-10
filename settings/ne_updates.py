@@ -10,7 +10,7 @@ from PyQt6.QtWidgets import QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButt
 from dataclasses import replace
 
 from core.ne_updates import (API_URL, FEED_URL, RELEASES_URL, GITEE_API_URL, GITEE_RELEASES_URL, PAGE_SIZE, MAX_PAGES,
-    MAX_RESPONSE_BYTES, release_page, release_feed, has_next_page, official_release_url)
+    MAX_RESPONSE_BYTES, NO_RELEASE_NOTES, release_page, release_feed, has_next_page, official_release_url)
 from core.ne_version import version_key
 from platform_integration.ne_install import VERSION
 from ui.ne_ui import add_dialog_header
@@ -291,6 +291,14 @@ class ReleaseChecker(QObject):
         if self.results:
             # Prefer the domestic download page only when version keys tie.
             latest = max(self.results.values(), key=lambda release: (release.key, release.source == 'gitee'))
+            # A mirror may publish the same tag without copying its release body.
+            if latest.notes == NO_RELEASE_NOTES:
+                donor = next((r for r in self.results.values()
+                              if r.key == latest.key and r.notes != NO_RELEASE_NOTES), None)
+                if donor is not None:
+                    latest = replace(latest, notes=donor.notes, notes_format=donor.notes_format,
+                                     title=latest.title or donor.title,
+                                     published_at=latest.published_at or donor.published_at)
             self.source = latest.source
             latest = replace(latest, checked_sources=tuple(sorted(self.results)),
                              unavailable_sources=tuple(sorted(self.errors)),
@@ -472,6 +480,9 @@ def _update_dialog(owner):
 
 
 def show_update_check(owner):
+    notification = getattr(owner, '_update_notification_dialog', None)
+    if notification is not None and not sip.isdeleted(notification):
+        notification.reject()
     dialog = _update_dialog(owner)
     dialog.show()
     dialog.check()
@@ -486,8 +497,5 @@ def show_update_available(owner, release):
     existing = getattr(owner, '_update_check_dialog', None)
     if existing is not None and not sip.isdeleted(existing):
         return existing
-    dialog = _update_dialog(owner)
-    dialog.setWindowTitle('发现新版本')
-    dialog._success(release)
-    dialog.show()
-    return dialog
+    from settings.ne_update_notification import show_release_notification
+    return show_release_notification(owner, release)

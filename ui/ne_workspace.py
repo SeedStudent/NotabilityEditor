@@ -20,7 +20,8 @@ class DesktopWorkspace(QObject):
         self.editor = EditorPage(owner.takeCentralWidget())
         self.home = HomePage(self.library, new_note=owner.create_new_note,
             open_note=owner.choose_file, import_note=self.import_note,
-            import_pdf=owner.import_pdf_as_ntb, open_path=owner.open_recent_file)
+            import_pdf=owner.import_pdf_as_ntb, open_path=owner.open_recent_file,
+            new_whiteboard=owner.create_whiteboard)
         self.home.changed.connect(self.library_changed)
         self.stack = QStackedWidget()
         self.stack.addWidget(self.home)
@@ -44,15 +45,16 @@ class DesktopWorkspace(QObject):
     def refresh_state(self):
         busy = self.busy()
         at_home = self.stack.currentWidget() is self.home
+        whiteboard = bool(getattr(self.owner.canvas, 'is_whiteboard', False))
         self.home.set_busy(busy)
         self.home_action.setEnabled(not busy and not at_home)
         self.import_action.setEnabled(not busy)
-        self.owner.page_toggle_action.setEnabled(not at_home and not busy)
+        self.owner.page_toggle_action.setEnabled(not at_home and not busy and not whiteboard)
         for name in ('编辑', '工具', '页面'):
-            self.owner.menus[name].setEnabled(not at_home)
+            self.owner.menus[name].setEnabled(not at_home and (name != '页面' or not whiteboard))
         for name, menu in self.owner.menus.items():
             menu.menuAction().setVisible(not at_home or name in ('文件', '设置', '帮助'))
-        if at_home:
+        if at_home or whiteboard:
             self.owner.page_sidebar.hide()
 
     def record(self, path):
@@ -70,7 +72,8 @@ class DesktopWorkspace(QObject):
         fullscreen=owner.editor_view.saved is not None
         owner.read_toolbar.setVisible(not fullscreen)
         owner.edit_toolbar.setVisible(not fullscreen)
-        owner.page_sidebar.setVisible(self.sidebar_visible and not fullscreen)
+        owner.page_sidebar.setVisible(self.sidebar_visible and not fullscreen
+                                      and not getattr(owner.canvas, 'is_whiteboard', False))
         self.refresh_state()
         owner.editor_view.schedule_cursor_refresh()
 
@@ -93,7 +96,8 @@ class DesktopWorkspace(QObject):
         owner = self.owner
         if not skip_leave_check and not owner.confirm_leave(self.return_home, continue_label='返回主页'):
             return
-        self.sidebar_visible = not owner.page_sidebar.isHidden()
+        if not getattr(owner.canvas, 'is_whiteboard', False):
+            self.sidebar_visible = not owner.page_sidebar.isHidden()
         old = owner.scroll.takeWidget()
         owner.close_document()
         owner.canvas = None

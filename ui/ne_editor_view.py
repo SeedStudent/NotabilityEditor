@@ -5,6 +5,17 @@ from PyQt6.QtGui import QAction, QCursor
 from PyQt6.QtWidgets import QApplication
 
 
+def wheel_zoom_factor(event):
+    delta = event.angleDelta().y()
+    if not delta:
+        delta = event.pixelDelta().y()
+    if delta > 0:
+        return 1.2
+    if delta < 0:
+        return 1 / 1.2
+    return None
+
+
 class EditorView(QObject):
     _EVENT_TYPES=frozenset((QEvent.Type.KeyPress,QEvent.Type.UngrabMouse,QEvent.Type.Resize,
         QEvent.Type.Move,QEvent.Type.Show,QEvent.Type.Hide,QEvent.Type.Close,
@@ -25,6 +36,9 @@ class EditorView(QObject):
         self.cursor_active = True
         self._layout_serial = 0
         self._view_anchor = None
+        self._anchor_restore_timer = QTimer(self)
+        self._anchor_restore_timer.setSingleShot(True)
+        self._anchor_restore_timer.timeout.connect(self._restore_anchor)
         self.action = QAction('全屏编辑', owner)
         from ui.ne_toolbar import tool_icon
         self.action.setIcon(tool_icon('expand'))
@@ -66,26 +80,47 @@ class EditorView(QObject):
         if o.canvas is None:return
         if self._view_anchor and self._view_anchor[0] is o.canvas:return
         viewport=o.scroll.viewport()
-        self._view_anchor=(o.canvas,o.canvas.mapFrom(viewport,viewport.rect().center()),o.zoom)
+        point=(o.canvas._nativeCenter(o.scroll) if getattr(o.canvas,'is_whiteboard',False)
+               else o.canvas.mapFrom(viewport,viewport.rect().center()))
+        self._view_anchor=(o.canvas,point,o.zoom)
 
     def restore_anchor(self):
-        self._layout_serial+=1;serial=self._layout_serial;anchor=self._view_anchor
-        def restore():
-            if sip.isdeleted(self) or sip.isdeleted(self.owner):return
-            if serial!=self._layout_serial:return
-            self._view_anchor=None
-            o=self.owner
-            if anchor is None or o.canvas is not anchor[0]:return
-            canvas,point,zoom=anchor;viewport=o.scroll.viewport()
-            if sip.isdeleted(canvas):return
-            if o.fit_width:o.fit()
-            ratio=o.zoom/zoom
-            target=canvas.mapTo(viewport,QPoint(round(point.x()*ratio),round(point.y()*ratio)))
-            delta=target-viewport.rect().center()
-            o.scroll.horizontalScrollBar().setValue(o.scroll.horizontalScrollBar().value()+delta.x())
-            o.scroll.verticalScrollBar().setValue(o.scroll.verticalScrollBar().value()+delta.y())
+        self._layout_serial += 1
+        self._anchor_restore_timer.start(80)
+
+    def _restore_anchor(self):
+        if sip.isdeleted(self) or sip.isdeleted(self.owner):
+            return
+        # A layout restore must not move the coordinate system while a pen,
+        # eraser, selection, image, sticky-note, read-pan or navigation gesture
+        # is still active.
+        if self.busy_gesture():
+            self._anchor_restore_timer.start(100)
+            return
+        anchor = self._view_anchor
+        self._view_anchor = None
+        o = self.owner
+        if anchor is None or o.canvas is not anchor[0]:
+            return
+        canvas, point, zoom = anchor
+        viewport = o.scroll.viewport()
+        if sip.isdeleted(canvas):
+            return
+        if getattr(canvas, 'is_whiteboard', False):
+            canvas._centerOn(o.scroll, point)
             self.schedule_cursor_refresh()
-        QTimer.singleShot(80,restore)
+            return
+        if o.fit_width:
+            o.fit()
+        ratio = o.zoom / zoom
+        target = canvas.mapTo(viewport, QPoint(round(point.x() * ratio),
+                                               round(point.y() * ratio)))
+        delta = target - viewport.rect().center()
+        o.scroll.horizontalScrollBar().setValue(
+            o.scroll.horizontalScrollBar().value() + delta.x())
+        o.scroll.verticalScrollBar().setValue(
+            o.scroll.verticalScrollBar().value() + delta.y())
+        self.schedule_cursor_refresh()
 
     def toggle(self, checked=False):
         o = self.owner
@@ -110,7 +145,7 @@ class EditorView(QObject):
             self.saved = None
             o.setWindowState(state);o.restoreGeometry(geometry)
             for widget,visible in zip((o.menuBar(),o.read_toolbar,o.edit_toolbar,o.statusBar()),self._normal_visibility):widget.setVisible(visible)
-            o.page_sidebar.setVisible(sidebar)
+            o.page_sidebar.setVisible(sidebar and not getattr(o.canvas,'is_whiteboard',False))
         self.action.setChecked(entering)
         self.action.setText('退出全屏' if entering else '全屏编辑')
         from ui.ne_toolbar import tool_icon
@@ -210,6 +245,20 @@ class EditorView(QObject):
         t = event.type()
         if t not in self._EVENT_TYPES:return False
         o = self.owner
+        c = o.canvas
+        viewport = o.scroll.viewport()
+        if (t == QEvent.Type.Wheel and c is not None and obj in (c, viewport)
+                and event.modifiers() & Qt.KeyboardModifier.ControlModifier):
+            if QApplication.activePopupWidget() or QApplication.activeModalWidget():
+                return False
+            if self.busy_gesture():
+                return False
+            factor = wheel_zoom_factor(event)
+            if factor is None:
+                return False
+            o.change_zoom(factor)
+            event.accept()
+            return True
         toolbar=self.fullscreen_toolbar
         if t in (QEvent.Type.MouseButtonRelease,QEvent.Type.Wheel):toolbar.settings_event(obj,event)
         if obj is toolbar.bar and t in (QEvent.Type.Resize,QEvent.Type.Move,QEvent.Type.Show,QEvent.Type.Hide):
@@ -247,9 +296,7 @@ class EditorView(QObject):
                 and not self.busy_gesture() and not getattr(o.canvas, 'selected_indices', ())
                 and not getattr(o.canvas, 'selected_image', None)):
                 self.leave();return True
-        c = o.canvas
         if c is None:return False
-        viewport = o.scroll.viewport()
         if t == QEvent.Type.MouseButtonDblClick and self.wake_sticky(event,obj):return True
         if obj in (c,viewport) and t in (QEvent.Type.MouseButtonPress,QEvent.Type.TabletPress,QEvent.Type.TouchBegin):
             toolbar.hide_settings()

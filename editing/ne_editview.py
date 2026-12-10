@@ -5,7 +5,7 @@ from collections import OrderedDict
 from dataclasses import replace
 from time import monotonic
 from PyQt6.QtCore import Qt,QRectF,QEvent,QByteArray,QBuffer,QIODevice,QSize,QTimer,QPoint,QPointF
-from PyQt6.QtGui import QPainter,QPen,QColor,QImage,QCursor
+from PyQt6.QtGui import QPainter,QPainterPath,QPen,QColor,QImage,QCursor
 from PyQt6.QtWidgets import QApplication
 from editing.ne_edits import EditModel,Stroke,HIGHLIGHT_COLORS,svg_strokes,paint_strokes
 from editing.ne_selection import SelectionMixin
@@ -76,6 +76,9 @@ class EditingMixin(ShapeDrawingMixin,ContinuousInkMixin,SelectionMixin):
         if self.page_layout:return self.sizes[page]
         return (self.note_width,self.note_height) if self.archive_path or self.ink else self.sizes[page]
 
+    def resizeImageCorner(self,original,corner,point,page):
+        return resize_corner(original,corner,point,self.editPageSize(page))
+
     def setSamplingPrecision(self,value):
         import math
         try:value=float(value)
@@ -93,6 +96,8 @@ class EditingMixin(ShapeDrawingMixin,ContinuousInkMixin,SelectionMixin):
         core.smart_interpolation=self.smart_interpolation
 
     def setEditTool(self,tool):
+        if getattr(self,'read_only',False):
+            tool='read'
         self.finishGesture()
         self._cancelReadingPan()
         if tool!='select':self.clearSelection()
@@ -240,7 +245,7 @@ class EditingMixin(ShapeDrawingMixin,ContinuousInkMixin,SelectionMixin):
             return
         page, bounds = geometry
         draw_width, draw_height = self.draw_sizes[page]
-        left = (self.width()-draw_width)/2
+        left = self.pageLeft(page)
         top = self.pageTop(page)
         color = QColor(self.pen_color if self.edit_tool == 'draw' else self.tape_color if self.edit_tool == 'tape' else self.highlight_color)
         # A semi-transparent fill helps assess the area without obscuring text.
@@ -248,7 +253,8 @@ class EditingMixin(ShapeDrawingMixin,ContinuousInkMixin,SelectionMixin):
         outline = QColor(self.pen_color if self.edit_tool == 'draw' else self.tape_color if self.edit_tool == 'tape' else self.highlight_color)
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setClipRect(QRectF(left, top, draw_width, draw_height),Qt.ClipOperation.IntersectClip)
+        if not getattr(self,'is_whiteboard',False):
+            painter.setClipRect(QRectF(left, top, draw_width, draw_height),Qt.ClipOperation.IntersectClip)
         # At subpixel widths the actual circular footprint may be hard to spot.
         # Draw a separate, nonfilled locator ring; the central painted nib remains
         # at exactly the chosen page-unit width (independent of the locator size).
@@ -283,7 +289,7 @@ class EditingMixin(ShapeDrawingMixin,ContinuousInkMixin,SelectionMixin):
 
     def pointOnPage(self,point,page=None):
         page=self.pageAt(point.y()) if page is None else page
-        w,h=self.draw_sizes[page];left=(self.width()-w)/2;top=self.pageTop(page)
+        w,h=self.draw_sizes[page];left=self.pageLeft(page);top=self.pageTop(page)
         if not QRectF(left,top,w,h).contains(point):return None
         nw,nh=self.editPageSize(page)
         return page,((point.x()-left)*nw/w,(point.y()-top)*nh/h)
@@ -300,8 +306,9 @@ class EditingMixin(ShapeDrawingMixin,ContinuousInkMixin,SelectionMixin):
         if hit and hit[0]==page:x1,y1=hit[1]
         page_width,page_height=self.editPageSize(page)
         x=min(x0,x1);y=min(y0,y1);width=abs(x1-x0);height=abs(y1-y0)
-        x=max(0.,min(x,page_width));y=max(0.,min(y,page_height))
-        width=min(width,page_width-x);height=min(height,page_height-y)
+        if not getattr(self,'is_whiteboard',False):
+            x=max(0.,min(x,page_width));y=max(0.,min(y,page_height))
+            width=min(width,page_width-x);height=min(height,page_height-y)
         self.update()
         if width<36 or height<28:
             window=self.window()
@@ -329,7 +336,7 @@ class EditingMixin(ShapeDrawingMixin,ContinuousInkMixin,SelectionMixin):
         page,rect=geometry
         draw_width,draw_height=self.draw_sizes[page]
         page_width,page_height=self.editPageSize(page)
-        left=(self.width()-draw_width)/2;top=self.pageTop(page)
+        left=self.pageLeft(page);top=self.pageTop(page)
         target=QRectF(left+rect.x()*draw_width/page_width,
                       top+rect.y()*draw_height/page_height,
                       rect.width()*draw_width/page_width,
@@ -404,7 +411,7 @@ class EditingMixin(ShapeDrawingMixin,ContinuousInkMixin,SelectionMixin):
                 # crossed strip through the edge before closing this gesture.
                 page=self.edits.pending['page'];w,h=self.draw_sizes[page]
                 nw,nh=self.editPageSize(page)
-                end=((position.x()-(self.width()-w)/2)*nw/w,
+                end=((position.x()-self.pageLeft(page))*nw/w,
                      (position.y()-self.pageTop(page))*nh/h)
                 start=self.edits.pending['points'][-1];fraction=1.
                 for lo,hi,p,q in ((0.,nw,start[0],end[0]),(0.,nh,start[1],end[1])):
@@ -415,10 +422,10 @@ class EditingMixin(ShapeDrawingMixin,ContinuousInkMixin,SelectionMixin):
         op=self.edits.pending
         previous_bounds=self._strokeDamageBounds(op)
         self.edits.extend(hit[1],force=getattr(self,'_force_endpoint',False),timestamp=getattr(self,'_input_time',None))
-        if op['kind']=='draw':
+        if op['kind'] in ('draw','erase'):
             page=op['page'];nw,nh=self.editPageSize(page);dw,dh=self.draw_sizes[page]
             bounds=previous_bounds.united(self._strokeDamageBounds(op))
-            rect=QRectF((self.width()-dw)/2+bounds.left()*dw/nw,
+            rect=QRectF(self.pageLeft(page)+bounds.left()*dw/nw,
                         self.pageTop(page)+bounds.top()*dh/nh,
                         bounds.width()*dw/nw,bounds.height()*dh/nh)
             self.update(rect.adjusted(-3,-3,3,3).toAlignedRect())
@@ -645,10 +652,10 @@ class EditingMixin(ShapeDrawingMixin,ContinuousInkMixin,SelectionMixin):
                     from images.ne_sticky import layout
                     (bx,by,bw,bh),_=layout(item['sticky']['arrow'],original[2],original[3])
                     body=(original[0]+bx,original[1]+by,bw,bh)
-                    rx,ry,rw,rh=resize_corner(body,corner,point,self.editPageSize(page))
+                    rx,ry,rw,rh=self.resizeImageCorner(body,corner,point,page)
                     sx,sy=rw/bw,rh/bh
                     box=(rx-bx*sx,ry-by*sy,original[2]*sx,original[3]*sy)
-                else:box=resize_corner(original,corner,point,self.editPageSize(page))
+                else:box=self.resizeImageCorner(original,corner,point,page)
                 self.resizeEditableImage(page,identifier,box)
             except ValueError:
                 pass  # Bad geometry must never abort Qt's event handler.
@@ -743,7 +750,7 @@ class EditingMixin(ShapeDrawingMixin,ContinuousInkMixin,SelectionMixin):
         offset=self.mapTo(viewport,QPoint())
         dw,dh=self.draw_sizes[page];nw,nh=self.editPageSize(page)
         def screen(point):
-            return QPointF(offset.x()+(self.width()-dw)/2+point[0]*dw/nw,
+            return QPointF(offset.x()+self.pageLeft(page)+point[0]*dw/nw,
                            offset.y()+self.pageTop(page)+point[1]*dh/nh)
         preview.setGeometry(viewport.rect())
         options=connectors.options(item,drag['index'])
@@ -960,6 +967,10 @@ class EditingMixin(ShapeDrawingMixin,ContinuousInkMixin,SelectionMixin):
                 edit_arrow(self,connection[1],None);self.selected_connector=None
                 self.editsChanged.emit();self.update();event.accept();return
             self.updateImageAction('delete');event.accept()
+        elif self.edit_tool=='select' and self._shortcut_matches('ink_copy',event):
+            self.copySelectedInk();event.accept()
+        elif self.edit_tool=='select' and self._shortcut_matches('ink_paste',event):
+            self.pasteSelectedInk();event.accept()
         elif self.edit_tool=='select' and (self._shortcut_matches('ink_delete',event) or event.key()==Qt.Key.Key_Backspace):
             self.deleteSelection();event.accept()
         elif self.edit_tool=='select' and self._shortcut_matches('ink_select_all',event):
@@ -981,7 +992,8 @@ class EditingMixin(ShapeDrawingMixin,ContinuousInkMixin,SelectionMixin):
         # may have inherited default (aliased) hints, so enable AA here too.
         # This also covers thumbnails, PDF export and edited cross-page ink.
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setClipRect(target,Qt.ClipOperation.IntersectClip)
+        if not getattr(self,'is_whiteboard',False):
+            painter.setClipRect(target,Qt.ClipOperation.IntersectClip)
         try:
             if not edited and not active and not moving:
                 renderer=self._ink_renderer(page)
@@ -1038,9 +1050,26 @@ class EditingMixin(ShapeDrawingMixin,ContinuousInkMixin,SelectionMixin):
         hit=self.pointOnPage(self.hover_point)
         if not hit:return
         page,_=hit;nw,nh=self.editPageSize(page);w,h=self.draw_sizes[page]
+        op=self.edits.pending
         rx=self.eraser_width*w/nw/2;ry=self.eraser_width*h/nh/2
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing,True)
+        if (op and op['kind']=='erase' and op.get('_deferred_erase')
+                and len(op['points'])>1):
+            target=QRectF(self.pageLeft(page),self.pageTop(page),w,h)
+            path=QPainterPath(QPointF(*op['points'][0]))
+            for point in op['points'][1:]:path.lineTo(QPointF(*point))
+            painter.save()
+            try:
+                painter.setClipRect(target,Qt.ClipOperation.IntersectClip)
+                painter.translate(target.left(),target.top())
+                painter.scale(w/nw,h/nh)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.setPen(QPen(QColor(80,110,160,90),self.eraser_width,
+                                    Qt.PenStyle.SolidLine,Qt.PenCapStyle.RoundCap,
+                                    Qt.PenJoinStyle.RoundJoin))
+                painter.drawPath(path)
+            finally:painter.restore()
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.setPen(QPen(QColor('white'),3));painter.drawEllipse(self.hover_point,rx,ry)
         painter.setPen(QPen(QColor('#333333'),1));painter.drawEllipse(self.hover_point,rx,ry)

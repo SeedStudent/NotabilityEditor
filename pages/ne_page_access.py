@@ -23,6 +23,9 @@ def inspect_page_access(bundle: bytes | None, path: str, visible_count: int,
         return PageAccess(reason='页面结构编辑仅支持原始 NTB 文件')
     if not bundle or not has_page_model:
         return PageAccess(reason='尚无可供保存的原生页面编辑模型')
+    from formats.ne_whiteboard import layout_mode, WHITEBOARD
+    if layout_mode(bundle) == WHITEBOARD:
+        return PageAccess(reason='白板使用单一连续画布，不进行分页管理')
     from formats.ne_paper_graph import paper_graph,expand_paper_graph
     from formats.ne_native import read_structure
     buf,root,events=read_structure(bundle)
@@ -87,6 +90,13 @@ def inspect_page_access(bundle: bytes | None, path: str, visible_count: int,
 
 
 def grant_page_access(canvas,prepared) -> PageAccess:
+    # Keep the validated loader object available to lower-level page edits.
+    # Direct model calls must apply the same per-page PDF safety gate as UI actions.
+    canvas._page_access_prepared=prepared
+    if getattr(prepared,'write_error',''):
+        canvas.page_edit_kind=None
+        canvas.page_edit_error='只读：'+prepared.write_error
+        return PageAccess(reason=canvas.page_edit_error)
     model=getattr(canvas,'edits',None)
     cached=getattr(prepared,'page_access_result',None)
     if (cached and cached[0] is getattr(prepared,'bundle_data',None)
@@ -100,6 +110,21 @@ def grant_page_access(canvas,prepared) -> PageAccess:
                                has_page_model=bool(model and hasattr(model,'page_plan')))
     canvas.page_edit_kind=access.writer
     canvas.page_edit_error=access.reason
+    canvas.orientation_editable=False
+    if access.writer:
+        orientation_result=getattr(prepared,'orientation_access_result',None)
+        if orientation_result is None or orientation_result[0] is not prepared.bundle_data:
+            supported=False
+            try:
+                from formats.ne_page_orientation import expand_orientation_pages
+                expand_orientation_pages(prepared.bundle_data)
+            except (ValueError,KeyError,IndexError,TypeError):
+                pass
+            else:
+                supported=True
+            orientation_result=(prepared.bundle_data,supported)
+            prepared.orientation_access_result=orientation_result
+        canvas.orientation_editable=orientation_result[1]
     if access.writer:
         model.min_pages=1
         model.max_pages=access.maximum

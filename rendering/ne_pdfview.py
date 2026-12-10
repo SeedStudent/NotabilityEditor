@@ -67,6 +67,7 @@ class PdfNoteCanvas(EditingMixin, QWidget):
         self.note_height = native_sheet_height(root, self.note_height)
         self.local_ink = root.get('data-local-ink') == '1'
         self.paper_template = json.loads(root.get('data-paper-template', 'null'))
+        self.template_pdf = json.loads(root.get('data-template-pdf', 'null'))
         self.ink = defaultdict(list)
         self.images = defaultdict(list)
         self.native_text = defaultdict(list)
@@ -109,7 +110,8 @@ class PdfNoteCanvas(EditingMixin, QWidget):
             self.image_layers=ImageLayers(pages,assets)
         else:
             self.image_layers=ImageLayers([{'stack':['ink'],'images':[]} for _ in range(self.page_count)])
-        self.official_image_edits=OfficialImageEdits(self.images)
+        self.official_image_edits=OfficialImageEdits(
+            self.images,whiteboard=getattr(self,'is_whiteboard',False))
         from rendering.ne_mixed_layers import register_layers
         if indexed:
             self.official_image_edits.register_layers(render_index.layers)
@@ -150,7 +152,8 @@ class PdfNoteCanvas(EditingMixin, QWidget):
         nw,nh=self.editPageSize(page)
         painter.save()
         try:
-            painter.setClipRect(target,Qt.ClipOperation.IntersectClip)
+            if not getattr(self,'is_whiteboard',False):
+                painter.setClipRect(target,Qt.ClipOperation.IntersectClip)
             painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform,True)
             painter.translate(target.left(),target.top())
             painter.scale(target.width()/nw,target.height()/nh)
@@ -182,7 +185,8 @@ class PdfNoteCanvas(EditingMixin, QWidget):
         nw,nh=self.editPageSize(page)
         painter.save()
         try:
-            painter.setClipRect(target,Qt.ClipOperation.IntersectClip)
+            if not getattr(self,'is_whiteboard',False):
+                painter.setClipRect(target,Qt.ClipOperation.IntersectClip)
             painter.translate(target.left(),target.top())
             painter.scale(target.width()/nw,target.height()/nh)
             for item in items:
@@ -283,7 +287,8 @@ class PdfNoteCanvas(EditingMixin, QWidget):
         nw,nh=self.editPageSize(target)
         if page!=target and (item['width']>nw+.001 or item['height']>nh+.001):
             raise ValueError('图片大于目标页，请先等比例缩小图片')
-        x=max(0.,min(nw-item['width'],x));y=max(0.,min(nh-item['height'],y))
+        if not getattr(self,'is_whiteboard',False):
+            x=max(0.,min(nw-item['width'],x));y=max(0.,min(nh-item['height'],y))
         if identifier.startswith(NATIVE_IMAGE_PREFIX):
             source_page=self.nativeImagePage(page);target_page=self.nativeImagePage(target)
             if page!=target and hasattr(self.edits,'order') and self.edits.order!=self.edits.initial:
@@ -331,7 +336,7 @@ class PdfNoteCanvas(EditingMixin, QWidget):
         if page!=target and before is not None:connected.add(page)
         for p in connected:
             dw,dh=self.draw_sizes[p]
-            self.update(QRectF((self.width()-dw)/2-48,self.pageTop(p)-48,
+            self.update(QRectF(self.pageLeft(p)-48,self.pageTop(p)-48,
                                dw+96,dh+96).toAlignedRect())
         # PDF/paper backgrounds contain no editable images and remain valid.
         for key in list(self.cache):
@@ -341,7 +346,7 @@ class PdfNoteCanvas(EditingMixin, QWidget):
         for index,item in ((page,before),(target,after)):
             if item is None or index in connected:continue
             dw,dh=self.draw_sizes[index];nw,nh=self.editPageSize(index)
-            rect=QRectF((self.width()-dw)/2+item['x']*dw/nw,
+            rect=QRectF(self.pageLeft(index)+item['x']*dw/nw,
                         self.pageTop(index)+item['y']*dh/nh,
                         item['width']*dw/nw,item['height']*dh/nh)
             self.update(rect.adjusted(-12,-12,12,12).toAlignedRect())
@@ -358,10 +363,10 @@ class PdfNoteCanvas(EditingMixin, QWidget):
         if before is None:return False
         before=dict(before)
         if identifier.startswith(NATIVE_IMAGE_PREFIX):
-            changed=self.official_image_edits.resize(self.nativeImagePage(page),identifier,*box,page_size=self.editPageSize(page))
+            changed=self.official_image_edits.resize(self.nativeImagePage(page),identifier,*box,page_size=None if getattr(self,'is_whiteboard',False) else self.editPageSize(page))
         else:
             key=self.edits.page_key(page) if hasattr(self.edits,'page_key') else page
-            changed=self.image_layers.resize(key,identifier,*box,page_size=self.editPageSize(page))
+            changed=self.image_layers.resize(key,identifier,*box,page_size=None if getattr(self,'is_whiteboard',False) else self.editPageSize(page))
         if changed:self.imageGeometryChanged(page,page,before,self.editableImageItem(page,identifier))
         return changed
 
@@ -374,7 +379,8 @@ class PdfNoteCanvas(EditingMixin, QWidget):
         if connection:
             r=connection[2];start,end=connectors.page_points(self,page,item,connection[1])
             nw,nh=self.editPageSize(page);painter.save()
-            painter.setClipRect(target,Qt.ClipOperation.IntersectClip)
+            if not getattr(self,'is_whiteboard',False):
+                painter.setClipRect(target,Qt.ClipOperation.IntersectClip)
             painter.translate(target.left(),target.top());painter.scale(target.width()/nw,target.height()/nh)
             path=connectors.route(start,end,r['path'],r['direction'],r.get('target_side'),r.get('bends'))
             painter.setPen(QPen(QColor(67,120,255,65),r['width']+6));painter.setBrush(Qt.BrushStyle.NoBrush);painter.drawPath(path)
@@ -386,7 +392,8 @@ class PdfNoteCanvas(EditingMixin, QWidget):
         try:
             painter.setPen(QPen(QColor('#4378ff' if 'sticky' in item else '#f59e0b' if item['locked'] else '#2563eb'),2,Qt.PenStyle.SolidLine if 'sticky' in item else Qt.PenStyle.DashLine))
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.setClipRect(target,Qt.ClipOperation.IntersectClip)
+            if not getattr(self,'is_whiteboard',False):
+                painter.setClipRect(target,Qt.ClipOperation.IntersectClip)
             rect=QRectF(target.left()+item['x']*target.width()/nw,
                         target.top()+item['y']*target.height()/nh,
                         item['width']*target.width()/nw,item['height']*target.height()/nh)
@@ -406,7 +413,7 @@ class PdfNoteCanvas(EditingMixin, QWidget):
     def imagePagePoint(self,page,position):
         """Translate a drag point even outside the page; resize clamps it."""
         dw,dh=self.draw_sizes[page]
-        left=(self.width()-dw)/2
+        left=self.pageLeft(page)
         nw,nh=self.editPageSize(page)
         return ((position.x()-left)*nw/dw,
                 (position.y()-self.pageTop(page))*nh/dh)
@@ -417,7 +424,7 @@ class PdfNoteCanvas(EditingMixin, QWidget):
         item=self.editableImageItem(page,identifier)
         if item is None or item['locked']:return None
         dw,dh=self.draw_sizes[page]
-        left=(self.width()-dw)/2
+        left=self.pageLeft(page)
         nw,nh=self.editPageSize(page)
         x,y,w,h=(item[k] for k in ('x','y','width','height'))
         if 'sticky' in item:
@@ -669,7 +676,8 @@ class PdfNoteCanvas(EditingMixin, QWidget):
         nw,nh=self.editPageSize(page)
         painter.save()
         try:
-            painter.setClipRect(target,Qt.ClipOperation.IntersectClip)
+            if not getattr(self,'is_whiteboard',False):
+                painter.setClipRect(target,Qt.ClipOperation.IntersectClip)
             painter.translate(target.x(),target.y())
             painter.scale(target.width()/nw,target.height()/nh)
             painter.setPen(QColor('black'))
@@ -728,20 +736,45 @@ class PdfNoteCanvas(EditingMixin, QWidget):
         for page,index in enumerate(self.pdf_pages):
             if index==key[0]:
                 w,h=self.draw_sizes[page]
-                self.update(QRectF((self.width()-w)/2,self.pageTop(page),w,h).toAlignedRect())
+                self.update(QRectF(self.pageLeft(page),self.pageTop(page),w,h).toAlignedRect())
 
     def _requestPdfPages(self,first,last,dpr):
         if not self.pdf_rasters:return
         forward=first>=self._last_visible_page;self._last_visible_page=first
         neighbours=[last+1,first-1] if forward else [first-1,last+1]
         pages=list(range(first,last+1))+neighbours
-        requests=[]
+        visible=[];prefetch=[]
         for page in pages:
             if not 0<=page<self.page_count or self.pdf_pages[page] is None:continue
             w,h=self.draw_sizes[page];w=max(1,round(w*dpr));h=max(1,round(h*dpr))
+            if self.page_layout and self.page_layout[page].get('pdf_rotation',0) in (90,270):
+                w,h=h,w
             factor=min(1.,math.sqrt(self.MAX_RENDER_PIXELS/(w*h)))
-            requests.append((self.pdf_pages[page],max(1,round(w*factor)),max(1,round(h*factor))))
-        self.pdf_rasters.request(requests)
+            key=(self.pdf_pages[page],max(1,round(w*factor)),max(1,round(h*factor)))
+            (visible if first<=page<=last else prefetch).append(key)
+        # Match the official renderer's task priority: while a stroke/erasure
+        # gesture is active, only the page under the pointer may use PDF
+        # rasterization. Neighbour prefetch resumes after the gesture.
+        if (getattr(getattr(self,'edits',None),'pending',None) is not None
+                or getattr(self,'_continuous_draw',None) is not None):
+            prefetch=[]
+        # Do not queue a neighbour that cannot coexist with the pinned
+        # visible page(s). Without this admission check, middle pages repeat a
+        # render/evict cycle between two neighbours even though the current
+        # page remains cached.
+        budget=getattr(self.pdf_rasters,'BUDGET',None)
+        if budget is not None:
+            remaining=max(0,budget-sum(key[1]*key[2]*4 for key in visible))
+            admitted=[]
+            for key in prefetch:
+                cost=key[1]*key[2]*4
+                if cost<=remaining:
+                    admitted.append(key);remaining-=cost
+            prefetch=admitted
+        # Visible rasters are pinned. Neighbouring-page prefetches may rotate
+        # through the remaining cache budget, but can never evict the page the
+        # user is currently annotating.
+        self.pdf_rasters.request(visible+prefetch,protected=visible)
 
     def _render_page(self, page, size, *, include_native_text=True, background_only=False, allow_async=False):
         # Bound allocations even at 500% zoom and on high-DPI displays.
@@ -765,12 +798,18 @@ class PdfNoteCanvas(EditingMixin, QWidget):
                                     self.editPageSize(page))
             if self.document and self.pdf_pages[page] is not None:
                 from rendering.ne_pdfrender import render_pdf_page
-                rendered=(self.pdf_rasters.get((self.pdf_pages[page],size.width(),size.height()))
-                          if allow_async and self.pdf_rasters else render_pdf_page(self.document,self.pdf_pages[page],size,supersample=self.pdf_supersampling))
+                rotation=self.page_layout[page].get('pdf_rotation',0) if self.page_layout else 0
+                render_size=QSize(size.height(),size.width()) if rotation in (90,270) else size
+                rendered=(self.pdf_rasters.get((self.pdf_pages[page],render_size.width(),render_size.height()))
+                          if allow_async and self.pdf_rasters else render_pdf_page(self.document,self.pdf_pages[page],render_size,supersample=self.pdf_supersampling))
                 pending=rendered is None
                 if not pending and rendered.isNull():
                     raise ValueError(f'第 {page+1} 页 PDF 渲染失败')
-                if not pending:painter.drawImage(0, 0, rendered)
+                if not pending:
+                    if rotation:
+                        from PyQt6.QtGui import QTransform
+                        rendered=rendered.transformed(QTransform().rotate(rotation))
+                    painter.drawImage(0, 0, rendered)
             # The native Notability ruled-paper template is NOT a PDF in the
             # archive: it lives in document settings. Keep its rendering
             # separate from imported PDF pages, and never alter the NTB data.
@@ -943,7 +982,7 @@ class PdfNoteCanvas(EditingMixin, QWidget):
                 first,last=self.pageAt(visible.top()),self.pageAt(visible.bottom())
             for page in range(first, last+1):
                 width,height = self.draw_sizes[page]
-                left = (self.width()-width)/2
+                left = self.pageLeft(page)
                 target = QRectF(left, self.tops[page], width, height)
                 try:
                     image = self._render_page(page, QSize(round(width*dpr), round(height*dpr)),background_only=True,allow_async=True)

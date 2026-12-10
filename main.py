@@ -1,12 +1,14 @@
-"""NotabilityEditor 0.8.0-Beta - local note viewer and ink editor."""
+"""NotabilityEditor 0.8.1-Beta - local note viewer and ink editor."""
 from infrastructure.ne_runtime_check import check_runtime
 check_runtime()
 from infrastructure.ne_diagnostics import operation as diagnostic_operation
-# Release channel: relese. This file is the v19 definition release.
+# Release channel: relese.
 # Compatibility revision: 2026-10-29 (native paper ranges and shapes).
 # Seamless pages: 2026-10-29, cross-page drawing and erasure.
 import sys
 if __name__ == '__main__':
+    from infrastructure.ne_profile import configure_profile
+    configure_profile(sys.argv)
     from infrastructure import ne_diagnostics as _early_diagnostics
     _early_diagnostics.install(qt=False)
     if '--diagnostics' in sys.argv:
@@ -23,7 +25,7 @@ from pathlib import Path
 from lxml import etree
 from PyQt6 import sip
 from infrastructure.ne_diagnostic_thread import DiagnosticQThread
-from PyQt6.QtCore import Qt, QEvent, QThread, pyqtSignal, QTimer, QSettings
+from PyQt6.QtCore import Qt, QEvent, QThread, pyqtSignal, pyqtSlot, QTimer, QSettings
 from PyQt6.QtGui import QAction, QKeySequence, QActionGroup, QIcon, QPixmap, QColor, QImageReader, QImage
 from PyQt6.QtPdf import QPdfDocument
 from PyQt6.QtSvgWidgets import QSvgWidget
@@ -56,8 +58,11 @@ from ui.ne_unsaved_dialog import (
 )
 from images.ne_inserted_images import rewrite_archive
 from ui.ne_shortcuts import ShortcutManager
+from ui.ne_shortcut_data import default_bindings
 from platform_integration.ne_userdata import migrate_user_data
 from editing.ne_save_session import SaveSession, SnapshotWorker, capture as capture_save, file_stamp
+
+SHORTCUT_DEFAULTS=default_bindings()
 
 
 class LoadWorker(DiagnosticQThread):
@@ -89,7 +94,8 @@ class LoadWorker(DiagnosticQThread):
             else:
                 index=result.render_index
                 result.page_access_pending=bool(result.bundle_data and index and index.page_count is not None
-                                                and result.path.lower().endswith('.ntb'))
+                                                and result.path.lower().endswith('.ntb')
+                                                and not result.write_error)
                 self.ready.emit(result)
                 if result.page_access_pending and not self.stop.is_set():
                     # Small native notes have no costly first raster to protect.
@@ -336,9 +342,11 @@ class Viewer(QMainWindow):
         self._restoring_page = False
         self.zoom = 1.0
         self.fit_width = False
-        self.setWindowTitle('NotabilityEditor 0.8.0-Beta')
+        self.setWindowTitle('NotabilityEditor 0.8.1-Beta')
         self.setWindowIcon(QIcon(str(icon_path())))
-        self.resize(1100,800)
+        available=self.screen().availableGeometry()
+        self.resize(min(1440,int(available.width()*.9)),
+                    min(960,int(available.height()*.9)))
         self.setMinimumSize(720,400)
         self.setAcceptDrops(True)
         self.scroll = QScrollArea()
@@ -355,6 +363,11 @@ class Viewer(QMainWindow):
         self.read_toolbar=self.addToolBar('阅读工具');self.read_toolbar.setMovable(False)
         self.read_toolbar.setStyleSheet('QToolBar { background:#ffffff; border:0; spacing:0; padding:0; }')
         self.reading_panel=ReadingPanel(self);self.read_toolbar.addWidget(self.reading_panel)
+        self.whiteboard_mode_label=QLabel('白板模式')
+        self.whiteboard_mode_label.setStyleSheet('color:#2563eb;font-weight:600;padding:0 8px;')
+        self.whiteboard_mode_label.setToolTip('阅读工具拖动平移 · Ctrl+滚轮缩放 · 适应内容返回全貌')
+        self.reading_panel.layout().insertWidget(4,self.whiteboard_mode_label)
+        self.whiteboard_mode_label.hide()
         self.enhance = self.action(self,'增强页面',self.toggle_enhance)
         self.enhance.setCheckable(True)
         self.strength = QSlider(Qt.Orientation.Horizontal)
@@ -400,7 +413,7 @@ class Viewer(QMainWindow):
         self.reading_panel.pdf_note_button.setIcon(tool_icon('import'))
         self.reading_panel.pdf_note_button.setObjectName('createPdfNote')
         self.reading_panel.pdf_note_button.setFixedSize(102,38)
-        self.reading_panel.pdf_note_button.setToolTip('导入 1～5000 页 PDF 为可编辑 NTB；支持横向、自定义和混合尺寸（Ctrl+Shift+N）')
+        self.reading_panel.pdf_note_button.setToolTip('导入 1～5000 页 PDF 为可编辑 NTB；支持横向、自定义和混合尺寸（'+SHORTCUT_DEFAULTS['pdf_note']+'）')
         self.page_sidebar=PageSidebar(self);self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea,self.page_sidebar)
         self._install_drop_target(self.page_sidebar)
         self._install_drop_target(self.page_sidebar.list.viewport())
@@ -419,7 +432,7 @@ class Viewer(QMainWindow):
         self.page_toggle_action=self.page_sidebar.toggleViewAction()
         self.page_toggle_action.triggered.connect(self.page_sidebar.set_user_visible)
         self.page_toggle_action.setText('页面管理');self.page_toggle_action.setIcon(tool_icon('pages'))
-        self.page_toggle_action.setIconVisibleInMenu(False);self.page_toggle_action.setShortcut(QKeySequence('Ctrl+Shift+P'))
+        self.page_toggle_action.setIconVisibleInMenu(False);self.page_toggle_action.setShortcut(QKeySequence(SHORTCUT_DEFAULTS['sidebar']))
         self.editor_panel.page_button.setDefaultAction(self.page_toggle_action)
         self.addAction(self.page_toggle_action)
         from ui.ne_editor_view import EditorView
@@ -436,12 +449,27 @@ class Viewer(QMainWindow):
         refresh_menu_state(self)
         QTimer.singleShot(0,self.offer_recovery)
 
+    def showEvent(self,event):
+        super().showEvent(event)
+        if not getattr(self,'_initial_positioned',False):
+            self._initial_positioned=True
+            QTimer.singleShot(0,self._center_initial_window)
+
+    @pyqtSlot()
+    def _center_initial_window(self):
+        if self.isVisible() and not self.isMaximized() and not self.isFullScreen():
+            frame=self.frameGeometry()
+            frame.moveCenter(self.screen().availableGeometry().center())
+            self.move(frame.topLeft())
+            from platform_integration.ne_windows import center_visible_window
+            center_visible_window(self)
+
     def show_default_settings(self):
         DefaultAppsDialog(self).exec()
 
     def page_sidebar_visibility_changed(self,visible):
         label='收起页面管理' if visible else '展开页面管理'
-        self.page_toggle_action.setToolTip(label+'（Ctrl+Shift+P）')
+        self.page_toggle_action.setToolTip(label+'（'+SHORTCUT_DEFAULTS['sidebar']+'）')
         self.editor_panel.page_button.setAccessibleName(label)
         if self.fit_width:QTimer.singleShot(0,self.fit)
 
@@ -487,6 +515,8 @@ class Viewer(QMainWindow):
     def _remember_current_page(self):
         timer=getattr(self,'_page_history_timer',None)
         if timer is not None:timer.stop()
+        if getattr(self.canvas,'is_whiteboard',False):
+            return False
         if (not self._page_history_ready or not self._page_history_path
                 or self._restoring_page or not self.canvas):
             return False
@@ -641,7 +671,7 @@ class Viewer(QMainWindow):
     def restore_edit_tool(self):
         tool = self.color_settings.value('editor/last_tool', 'read')
         if not isinstance(tool, str) or tool not in self.tools:tool = 'read'
-        if not self.prepared.path.lower().endswith('.ntb'):tool = 'read'
+        if not self.prepared.path.lower().endswith('.ntb') or self.prepared.write_error:tool = 'read'
         self.tools[tool].setChecked(True)
         self.editor_panel.set_tool(tool)
         if hasattr(self.canvas, 'setEditTool'):
@@ -670,11 +700,11 @@ class Viewer(QMainWindow):
         if tool=='draw':self.statusBar().showMessage('画笔：移入页面可预览笔尖 · 宽度 0.1～128 · Ctrl+Z 撤销')
         if tool=='shape':self.statusBar().showMessage('图形：拖动绘制 · Shift 正方形、圆或 45° 直线 · Esc 取消 · 选择工具移动 · Ctrl+Z 撤销')
         if tool=='highlight':self.statusBar().showMessage('荧光笔：移入页面可预览半透明笔尖 · 宽度 0.1～256 · Ctrl+Z 撤销')
-        if tool=='tape':self.statusBar().showMessage('遮字胶带：拖动遮盖内容 · Ctrl+Shift+T 临时揭开/恢复 · 选择工具移动 · 橡皮擦移除')
+        if tool=='tape':self.statusBar().showMessage('遮字胶带：拖动遮盖内容 · '+SHORTCUT_DEFAULTS['tape_reveal']+' 临时揭开/恢复 · 选择工具移动 · 橡皮擦移除')
 
     def insert_image(self):
         if (not self.prepared or not hasattr(self.canvas,'image_layers') or
-                not self.prepared.path.lower().endswith('.ntb') or self.worker):return
+                not self.prepared.path.lower().endswith('.ntb') or self.prepared.write_error or self.worker):return
         source,_=QFileDialog.getOpenFileName(self,'选择要插入的图片','','图片 (*.png *.jpg *.jpeg *.webp *.bmp)')
         if not source:return
         if not self._image_compat_notice_shown:
@@ -786,7 +816,7 @@ class Viewer(QMainWindow):
         refresh_menu_state(self)
         if hasattr(self,'page_sidebar'):self.page_sidebar.invalidate(ink_change=True)
         model=self.canvas.edits if hasattr(self.canvas,'edits') else None
-        editable=bool(self.prepared and self.prepared.path.lower().endswith('.ntb') and not self.worker and not self.pdf_importer)
+        editable=bool(self.prepared and self.prepared.path.lower().endswith('.ntb') and not self.prepared.write_error and not self.worker and not self.pdf_importer)
         self.undo_action.setEnabled(bool(editable and model and model.can_undo))
         self.redo_action.setEnabled(bool(editable and model and model.can_redo))
         self._edit_revision+=1
@@ -816,14 +846,26 @@ class Viewer(QMainWindow):
         self.snapshot_worker=worker
         worker.baseline_ready.connect(self.use_save_baseline)
         worker.durable.connect(self.local_save_durable)
-        worker.failed.connect(lambda message:self.statusBar().showMessage('本地恢复快照未完成：'+message,6000))
-        def finished():
-            if self.snapshot_worker is worker:self.snapshot_worker=None
-            worker.deleteLater()
-            if self.save_session and self._has_unsaved_changes() and self._edit_revision>snapshot.revision:
-                self._snapshot_timer.start()
-        worker.finished.connect(finished)
+        # Keep queued callbacks tied to the Viewer's QObject lifetime.
+        worker.failed.connect(self.snapshot_failed)
+        worker.finished.connect(self.snapshot_finished)
         worker.start()
+
+    @pyqtSlot()
+    def snapshot_finished(self):
+        worker=self.sender()
+        if worker is None or self.snapshot_worker is not worker:return
+        self.snapshot_worker=None
+        revision=worker.snapshot.revision
+        worker.deleteLater()
+        if self.save_session and self._has_unsaved_changes() and self._edit_revision>revision:
+            self._snapshot_timer.start()
+
+    @pyqtSlot(str)
+    def snapshot_failed(self,message):
+        worker=self.sender()
+        if worker is None or self.snapshot_worker is not worker:return
+        self.statusBar().showMessage('本地恢复快照未完成：'+message,6000)
 
     def use_save_baseline(self,path):
         if self.save_session and str(self.save_session.baseline)==path and self.prepared:
@@ -950,7 +992,7 @@ class Viewer(QMainWindow):
         for page in range(canvas.page_count):
             if canvas.edits.state(page)[0]:
                 return False
-            key=canvas.edits.page_key(page)
+            key=canvas.edits.page_key(page) if hasattr(canvas.edits,'page_key') else page
             if canvas.image_layers.items(key):
                 return False
             if any(int(image.get('data-event-id',-1)) not in deleted
@@ -999,6 +1041,9 @@ class Viewer(QMainWindow):
 
     @diagnostic_operation('dispatch_save')
     def save_ntb(self,after=None,save_as=False):
+        if self.prepared and self.prepared.write_error:
+            self.statusBar().showMessage('只读 · '+self.prepared.write_error)
+            return
         from ui.ne_sticky_inline import commit_pending
         if not commit_pending(self.canvas):return
         if self.saver:
@@ -1034,7 +1079,8 @@ class Viewer(QMainWindow):
                     return
                 default = str(available_note_path(folder, Path(default).name))
             dialog_title=(
-                '保存新建笔记为 NTB' if first_save and getattr(draft,'kind',None)=='new'
+                '保存白板为 NTB' if first_save and getattr(self.canvas,'is_whiteboard',False)
+                else '保存新建笔记为 NTB' if first_save and getattr(draft,'kind',None)=='new'
                 else '首次保存 PDF 笔记为 NTB' if first_save
                 else '另存为 NTB')
             target,_=QFileDialog.getSaveFileName(self,dialog_title,default,'Notability Bundle (*.ntb)')
@@ -1055,8 +1101,11 @@ class Viewer(QMainWindow):
             # index as-is, regardless of original page count or page layout.
             # Only an explicitly changed page_plan may enter a destructive path.
         target=str(Path(target).resolve())
-        plan=self.canvas.edits.page_plan() if hasattr(self.canvas.edits,'page_plan') else None
-        if plan is not None and getattr(self.canvas,'page_edit_kind',None) in (
+        edits=self.canvas.edits
+        plan=edits.page_plan() if hasattr(edits,'page_plan') else None
+        structure_changed=(edits.page_structure_changed()
+                           if hasattr(edits,'page_structure_changed') else plan is not None)
+        if plan is not None and structure_changed and getattr(self.canvas,'page_edit_kind',None) in (
                 'official_grouped_pdf','official_grouped_paper',
                 'materialized_grouped_pdf','ntb18_mixed_pdf'):
             choice=QMessageBox.question(self,'官方分组页面保存确认',
@@ -1186,6 +1235,9 @@ class Viewer(QMainWindow):
 
     @diagnostic_operation('export_pdf')
     def export_to_pdf(self):
+        if getattr(self.canvas,'is_whiteboard',False):
+            self.statusBar().showMessage('白板请保存为 NTB；当前尚未提供白板范围裁剪导出',5000)
+            return
         if self.saver:
             self.save_ntb(after=self.export_to_pdf)
             self.statusBar().showMessage('正在更新 NTB，完成后继续导出 PDF…')
@@ -1223,6 +1275,9 @@ class Viewer(QMainWindow):
 
     @diagnostic_operation('export_note')
     def export_to_note(self):
+        if getattr(self.canvas,'is_whiteboard',False):
+            self.statusBar().showMessage('白板请保存为 NTB；当前尚未提供白板范围裁剪导出',5000)
+            return
         if self.saver:
             self.save_ntb(after=self.export_to_note)
             self.statusBar().showMessage('正在更新 NTB，完成后继续导出 NOTE…')
@@ -1313,7 +1368,7 @@ class Viewer(QMainWindow):
             return
         # Preflight before allocating the application-owned import draft.
         try:
-            import fitz
+            import pymupdf as fitz
             with fitz.open(str(pdf_path)) as probe:
                 if probe.needs_pass:
                     raise ValueError('加密 PDF 暂不支持，请先解密后导入。')
@@ -1390,21 +1445,48 @@ class Viewer(QMainWindow):
             return
         preset,background=dialog.values()
         color=dialog.paper_color
+        template=dialog.template()
         if not self.confirm_leave(
-                lambda: self._create_new_note_draft(preset,background,color),
+                lambda: self._create_new_note_draft(preset,background,color,template),
                 continue_label='新建笔记'):
             return
-        self._create_new_note_draft(preset,background,color)
+        self._create_new_note_draft(preset,background,color,template)
 
-    def _create_new_note_draft(self,preset,background,color='#ffffff'):
+    def _create_new_note_draft(self,preset,background,color='#ffffff',template=None):
         from import_export.ne_importdraft import NewNoteDraft
         from import_export.ne_newnote import create_newnote_ntb
         draft=NewNoteDraft()
         try:
-            create_newnote_ntb(draft.path,preset,background,color=color)
+            create_newnote_ntb(draft.path,preset,background,color=color,template=template)
         except Exception as exc:
             draft.cleanup()
             QMessageBox.warning(self,'无法新建笔记',str(exc))
+            return False
+        self._pending_new_note_draft=draft
+        self.open_file(str(draft.path),skip_leave_check=True)
+        return True
+
+    @diagnostic_operation('new_whiteboard')
+    def create_whiteboard(self):
+        if hasattr(self,'workspace') and self.workspace.busy():return
+        if self.worker or self.saver or self.pdf_importer:return
+        if not self.confirm_leave(self._create_whiteboard_draft,
+                                  continue_label='创建白板'):
+            return
+        self._create_whiteboard_draft()
+
+    def _create_whiteboard_draft(self):
+        from import_export.ne_importdraft import NewNoteDraft
+        from import_export.ne_whiteboard import create_whiteboard_ntb
+        draft=NewNoteDraft()
+        filename=draft.path.name.replace('新建笔记','新建白板',1)
+        draft.path=draft.path.with_name(filename)
+        draft.suggested_path=draft.suggested_path.with_name(filename)
+        try:
+            create_whiteboard_ntb(draft.path,title=draft.path.stem)
+        except Exception as exc:
+            draft.cleanup()
+            QMessageBox.warning(self,'无法创建白板',str(exc))
             return False
         self._pending_new_note_draft=draft
         self.open_file(str(draft.path),skip_leave_check=True)
@@ -1511,6 +1593,7 @@ class Viewer(QMainWindow):
     def install_page_access(self,prepared):
         # A late result from an old open must never change the current model.
         if self.prepared is not prepared or not hasattr(self.canvas,'pagesChanged'):return
+        if getattr(self.canvas,'is_whiteboard',False):return
         grant_page_access(self.canvas,prepared)
         self.page_sidebar.refresh();refresh_menu_state(self)
 
@@ -1562,8 +1645,16 @@ class Viewer(QMainWindow):
             root = etree.fromstring(prepared.svg)
             if prepared.archive_path or document:
                 note_height = float(root.get('data-page-height',str(prepared.height)))
-                diagnostic_stage("install note: construct PdfNoteCanvas")
-                canvas = PdfNoteCanvas(document,prepared.svg,prepared.width,note_height,archive_path=prepared.archive_path,pdf_source_path=prepared.pdf_path,render_index=prepared.render_index)
+                diagnostic_stage("install note: construct canvas")
+                canvas_type=PdfNoteCanvas
+                whiteboard = (prepared.note_kind == 'whiteboard'
+                              or root.get('data-whiteboard')=='1')
+                if whiteboard:
+                    from rendering.ne_whiteboard import WhiteboardCanvas
+                    canvas_type=WhiteboardCanvas
+                canvas = canvas_type(document,prepared.svg,prepared.width,note_height,archive_path=prepared.archive_path,pdf_source_path=prepared.pdf_path,render_index=prepared.render_index)
+                if prepared.note_kind == 'whiteboard' and not getattr(canvas,'is_whiteboard',False):
+                    raise ValueError('白板笔记未能进入白板模式')
                 canvas.setEnhancementStrength(self.strength.value()/100)
                 canvas.setEnhanced(self.enhance.isChecked())
                 canvas.setInkVisible(self.ink.isChecked())
@@ -1571,7 +1662,8 @@ class Viewer(QMainWindow):
                 canvas.setSamplingPrecision(self.color_settings.value('draw/sampling_spacing',.05))
                 canvas.setSmartInterpolation(
                     self.color_settings.value('draw/smart_interpolation',True,type=bool))
-                canvas.setSeamlessPages(self.seamless_pages_action.isChecked())
+                if not getattr(canvas,'is_whiteboard',False):
+                    canvas.setSeamlessPages(self.seamless_pages_action.isChecked())
                 count = canvas.page_count
             else:
                 canvas = QSvgWidget()
@@ -1604,15 +1696,20 @@ class Viewer(QMainWindow):
             self.record_recent_file(prepared.path)
         self.disk_bundle = prepared.bundle_data
         self.disk_stamp = file_stamp(prepared.path)
-        if prepared.path.lower().endswith('.ntb'):
+        canvas.read_only=bool(prepared.write_error)
+        if prepared.path.lower().endswith('.ntb') and not prepared.write_error:
             self.save_session=SaveSession(prepared.path,prepared.bundle_data)
         if hasattr(canvas,'pagesChanged'):
             canvas.pagesChanged.connect(self.pages_changed)
             # One capability check for ALL page controls, performed only after
             # the real page model is available. A page with unknown provenance
             # does not, by itself, disable insert/whole-page duplicate.
-            grant_page_access(canvas,prepared)
-        self.edit_toolbar.setEnabled(prepared.path.lower().endswith('.ntb'))
+            if getattr(canvas,'is_whiteboard',False):
+                canvas.page_edit_kind=None
+                canvas.page_edit_error='白板使用连续画布，不提供分页操作。'
+            else:
+                grant_page_access(canvas,prepared)
+        self.edit_toolbar.setEnabled(prepared.path.lower().endswith('.ntb') and not prepared.write_error)
         self.tools['read'].setChecked(True);self.editor_panel.set_tool('read');self.editor_panel.selection_changed(0)
         self.tape_reveal_action.setChecked(False)
         self.update_edit_settings()
@@ -1626,6 +1723,8 @@ class Viewer(QMainWindow):
         self.edit_changed()
         self.scroll.setWidgetResizable(False)
         self.scroll.setWidget(canvas)
+        if getattr(canvas,'is_whiteboard',False):
+            canvas.initializeViewport(self.scroll)
         self.editor_view.image_toolbar.attach(canvas)
         self.editor_view.sticky_toolbar.attach(canvas)
         self._install_drop_target(canvas)
@@ -1637,10 +1736,20 @@ class Viewer(QMainWindow):
         self.edit_changed()  # Recompute title, including the unsaved PDF draft marker.
         self.workspace.show_editor()
         self.fit()
-        self.scroll.verticalScrollBar().setValue(0)
-        restored_position,restored_page=self._restore_page_history(prepared.path,count)
+        if getattr(canvas,'is_whiteboard',False):
+            restored_position,restored_page=None,None
+            self._page_history_path=None
+            self._page_history_ready=False
+        else:
+            self.scroll.verticalScrollBar().setValue(0)
+            restored_position,restored_page=self._restore_page_history(prepared.path,count)
         draft_kind=self._unsaved_draft_kind()
-        if draft_kind=='pdf':
+        if prepared.write_error:
+            self.statusBar().showMessage(f'{Path(prepared.path).name} · 只读 · '+prepared.write_error)
+        elif getattr(canvas,'is_whiteboard',False):
+            prefix='新建白板草稿 · 尚未保存 NTB · ' if draft_kind=='new' else f'{Path(prepared.path).name} · 白板模式 · '
+            self.statusBar().showMessage(prefix+'阅读工具拖动平移 · Ctrl+滚轮缩放 · 适应内容返回全貌')
+        elif draft_kind=='pdf':
             self.statusBar().showMessage(f'PDF 已导入临时缓存 · {count} 页 · 尚未保存 NTB（Ctrl+S 选择位置）')
         elif draft_kind=='new':
             self.statusBar().showMessage(f'新建笔记草稿 · {count} 页 · 尚未保存 NTB（Ctrl+S 选择位置）')
@@ -1652,7 +1761,7 @@ class Viewer(QMainWindow):
                 restored=f'  ·  已恢复第 {restored_page} 页 / {zoom_label}'
             self.statusBar().showMessage(f'{Path(prepared.path).name}  ·  {count} 页{restored}')
         diagnostic_stage("install note: attach page sidebar")
-        self.page_sidebar.attach(canvas)
+        self.page_sidebar.attach(None if getattr(canvas,'is_whiteboard',False) else canvas)
         self.gpu.attach(canvas)
         if hasattr(canvas,'enablePageWarmup'):canvas.enablePageWarmup()
         if hasattr(canvas,'enableViewTiles'):canvas.enableViewTiles()
@@ -1677,10 +1786,11 @@ class Viewer(QMainWindow):
     def close_document(self):
         self._snapshot_timer.stop()
         if self.snapshot_worker:
-            self.snapshot_worker.stop.set()
-            self.snapshot_worker.wait()
-            self.snapshot_worker.deleteLater()
+            worker=self.snapshot_worker
             self.snapshot_worker=None
+            worker.stop.set()
+            worker.wait()
+            worker.deleteLater()
         remember=getattr(self,'_remember_current_page',None)
         if remember:remember()
         if hasattr(self,'_page_history_timer'):self._page_history_timer.stop()
@@ -1708,6 +1818,7 @@ class Viewer(QMainWindow):
             self.save_session=None
 
     def _sync_page_now(self):
+        if getattr(self.canvas,'is_whiteboard',False):return
         if self.canvas and hasattr(self.canvas,'pageAt'):
             self.page.setValue(self.canvas.pageAt(self.scroll.verticalScrollBar().value()+12)+1)
             if hasattr(self,'page_sidebar'):self.page_sidebar.sync(self.page.value()-1)
@@ -1727,6 +1838,7 @@ class Viewer(QMainWindow):
         self._sync_page_now()
 
     def go_page(self,page):
+        if getattr(self.canvas,'is_whiteboard',False):return
         if self.canvas and hasattr(self.canvas,'pageTop'):
             page=max(1,min(self.canvas.page_count,page))
             self.scroll.verticalScrollBar().setValue(self.canvas.pageTop(page-1))
@@ -1745,11 +1857,25 @@ class Viewer(QMainWindow):
     def fit(self):
         self.fit_width = True
         if self.canvas:
+            if getattr(self.canvas,'is_whiteboard',False):
+                # Fitting a whiteboard is an explicit one-off navigation
+                # action. Window/fullscreen resizes must preserve a panned
+                # viewport instead of repeatedly centering all content.
+                self.fit_width=False
+                self.canvas.fitContent(self.scroll)
+                self.zoom=self.canvas.zoom
+                self.zoom_label.setText(f'{round(self.zoom*100)}%')
+                return
             width = max(w for w,h in self.canvas.sizes) if hasattr(self.canvas,'sizes') else self.prepared.width
             self.apply_zoom((self.scroll.viewport().width()-36)/width)
 
     def apply_zoom(self,zoom):
         if not self.canvas:
+            return
+        if getattr(self.canvas,'is_whiteboard',False):
+            self.canvas.zoomViewport(self.scroll,zoom)
+            self.zoom=self.canvas.zoom
+            self.zoom_label.setText(f'{round(self.zoom*100)}%')
             return
         zoom = max(.2,min(5.,zoom))
         bar = self.scroll.verticalScrollBar()
@@ -1813,6 +1939,7 @@ class Viewer(QMainWindow):
 
 
     def toggle_seamless_pages(self,enabled):
+        if getattr(self.canvas,'is_whiteboard',False):return
         self.color_settings.setValue('view/seamless_pages',bool(enabled))
         self.color_settings.sync()
         canvas=self.canvas
@@ -1976,7 +2103,7 @@ def main():
     app = NativeApplication(sys.argv)
     app.setOrganizationName('NotabilityEditor')
     app.setApplicationName('NotabilityEditor')
-    app.setApplicationVersion('0.8.0-Beta')
+    app.setApplicationVersion('0.8.1-Beta')
     app.setWindowIcon(QIcon(str(icon_path())))
     app.setStyleSheet(APP_STYLE)
     diagnostic_stage("main window creation")

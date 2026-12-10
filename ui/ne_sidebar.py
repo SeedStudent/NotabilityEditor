@@ -168,6 +168,13 @@ class PageSidebar(QDockWidget):
         self.actions['paste_before'].setToolTip('在当前页前插入剪贴板页面，保留当前页')
         self.actions['paste'].setToolTip('在当前页后插入剪贴板页面，保留当前页（Ctrl+V）')
         self.actions['paste_replace'].setToolTip('以剪贴板整页替换当前页（包括笔迹、图片和底图），可通过 Ctrl+Z 撤销')
+        self.orientation_menu=self.menu.addMenu('当前页方向')
+        style_menu(self.orientation_menu)
+        for name,label in (('portrait','竖向'),('landscape','横向')):
+            action=self.orientation_menu.addAction(label)
+            action.setCheckable(True)
+            action.triggered.connect(lambda checked=False,n=name:self.perform(n))
+            self.actions[name]=action
         # A new blank NOTE page follows this document's native paper template.
         # Background type is NOT chosen per page: for native NTB it belongs to
         # the document (blank / ruled / dotted), and the old choice menu could
@@ -196,6 +203,9 @@ class PageSidebar(QDockWidget):
 
     def set_user_visible(self, visible):
         """Persist explicit panel choices; home/fullscreen hides are temporary."""
+        if getattr(self.owner.canvas,'is_whiteboard',False):
+            self.hide()
+            return
         visible = bool(visible)
         self.setVisible(visible)
         self.owner.color_settings.setValue('view/page_sidebar_visible', visible)
@@ -245,7 +255,8 @@ class PageSidebar(QDockWidget):
         self._tiles_connected=None
         self.set_batch_mode(False)
         self.clipboard=None;self.search.clear()
-        self.canvas=canvas if hasattr(canvas,'page_count') else None
+        self.canvas=(canvas if hasattr(canvas,'page_count')
+                     and not getattr(canvas,'is_whiteboard',False) else None)
         if self.canvas is not None and hasattr(self.canvas,'inkPreviewChanged'):
             self.canvas.inkPreviewChanged.connect(self.schedule_current_preview)
         if (self.canvas and getattr(self.canvas,'page_edit_error','')
@@ -323,6 +334,10 @@ class PageSidebar(QDockWidget):
         maximum=getattr(model,'max_pages',None)
         capacity=bool(editable and (maximum is None or count<maximum))
         known=bool(editable and model and model.is_known_page(current))
+        orientation=bool(editable and known and getattr(self.canvas,'orientation_editable',False))
+        if orientation:
+            from formats.ne_page_orientation import orientation_page_supported
+            orientation=orientation_page_supported(self.canvas,w.prepared,current)
         for name,action in self.actions.items():
             action.setEnabled(False)
         # Non-destructive full-page duplicate and new blank page should not
@@ -341,6 +356,11 @@ class PageSidebar(QDockWidget):
         self.actions['paste_replace'].setEnabled(bool(editable and known and clipboard_known))
         self.actions['move_up'].setEnabled(editable and current>0)
         self.actions['move_down'].setEnabled(editable and current<count-1)
+        self.orientation_menu.setEnabled(orientation)
+        width,height=self.canvas.sizes[current] if self.canvas and count else (0,0)
+        for name,landscape in (('portrait',False),('landscape',True)):
+            self.actions[name].setEnabled(orientation)
+            self.actions[name].setChecked(bool(count and ((width>height)==landscape)))
         self.batch_action.setEnabled(editable)
         self.batch_button.setEnabled(editable or self.batch_mode)
         reason=self.unavailable_reason()
@@ -460,6 +480,7 @@ class PageSidebar(QDockWidget):
             elif name=='duplicate':model.insert(page+1,model.snapshot(page))
             elif name=='move_up':model.move(page,page-1)
             elif name=='move_down':model.move(page,page+1)
+            elif name in ('portrait','landscape'):model.set_orientation(page,name=='landscape')
             elif name in ('before','insert'):
                 model.insert(page+(name=='insert'),paper_kind='follow')
             elif name=='delete':model.delete(page)

@@ -28,7 +28,7 @@ def read(events,b,page_indices=None,layer_states=None):
             paper=n.child_table(b,p,15);color='#ffffff'
             if paper and paper.field(4):color='#'+bytes(b.data[paper.field(4):paper.field(4)+3]).hex()
             blocks[ident]=dict(page=page,x=x,y=y,width=w,height=h,event_id=ident,background=color,margins=struct.unpack_from('<4f',b.data,p.field(19)) if p.field(19) else (3.,10.,5.,5.))
-            content.setdefault(ident,[]);paragraphs.setdefault(ident,[]);checkboxes.setdefault(ident,[])
+            content.setdefault(ident,[]);paragraphs.setdefault(ident,[]);checkboxes.setdefault(ident,{})
         elif kind in (7,8):
             field=target(p,2)
             if field not in blocks:continue
@@ -78,7 +78,8 @@ def read(events,b,page_indices=None,layer_states=None):
             t=n.child_table(b,p,10)
             if t:changes['link']=string(t,0) or None
             for c in chars[start:end]:
-                c['style'].update({k:v for k,v in changes.items() if v is not None})
+                c['style'].update({k:v for k,v in changes.items()
+                                   if v is not None or k=='highlight'})
                 if 'link' in changes and changes['link'] is None:c['style'].pop('link',None)
         elif kind==13:
             field=target(p,7)
@@ -89,17 +90,22 @@ def read(events,b,page_indices=None,layer_states=None):
             if decor:
                 kind_name=DECORATORS.get(b.data[decor.field(0)] if decor.field(0) else 0,'none')
                 changes['list']=kind_name
-                if indent and indent.field(0) and kind_name in ('bullet','number','check'):
-                    level=b.data[indent.field(0)] if indent.field(0) else 0
-                    if level:changes['indent']=min(7,level+1)
-                if lang:changes['language']=string(lang,0) or 'plaintext'
+            # The official editor sends each paragraph property independently:
+            # its language selector emits no decorator, and outdent emits a
+            # SetIndentLevel whose scalar value may be the default zero.
+            if indent:
+                level=b.data[indent.field(0)] if indent.field(0) else 0
+                changes['indent']=min(7,level+1)
+            if lang:changes['language']=string(lang,0) or 'plaintext'
             paragraphs[field].append((seq(p.field(0)),seq(p.field(1)),changes))
         elif kind==28:
             field=target(p,0)
             if field not in checkboxes:continue
             location=seq(p.field(1)) if p.field(1) else None
             checked=bool(b.data[p.field(2)]) if p.field(2) else False
-            checkboxes[field].append((location,checked))
+            previous=checkboxes[field].get(location)
+            if previous is None or ident>previous[0]:
+                checkboxes[field][location]=(ident,checked)
     hidden=n.hidden_image_event_ids(events,b);layers=n.native_image_event_state(events,b) if layer_states is None else layer_states
     result=[]
     for ident,block in blocks.items():
@@ -112,9 +118,11 @@ def read(events,b,page_indices=None,layer_states=None):
                 a=next((i for i,c in enumerate(chars) if c['id']==start),-1)
                 z=next((i for i,c in enumerate(chars) if c['id']==end),len(chars))
                 if a<=index<z:state.update(changes)
+            if state['list'] not in ('bullet','number','check') or state.get('indent',1)<=1:
+                state.pop('indent',None)
             if state['list']!='codeblock':state.pop('language',None)
             if state['list']=='check':
-                state['checked']=next((value for location,value in checkboxes[ident] if location==anchor),False)
+                state['checked']=checkboxes[ident].get(anchor,(None,False))[1]
             if state['list']=='codeblock':
                 for run in state['runs']:run['code']=True
             if runs and all(r['bold'] and r['size']==runs[0]['size'] for r in runs):

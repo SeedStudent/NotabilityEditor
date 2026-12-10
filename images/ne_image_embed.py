@@ -12,11 +12,12 @@ import time
 
 import formats.ne_ntb as n
 from formats.ne_native import Builder,NativeWriteError,read_structure
+from formats.ne_schema_version import NATIVE_WRITE_VERSIONS
 
 
 def _page_refs(buf,root,events,count):
     version=buf.u16(root.field(7)) if root.field(7) else None
-    if root.slots!=8 or root.field(2) or version is None or version<18:
+    if root.slots!=8 or root.field(2) or version not in NATIVE_WRITE_VERSIONS:
         raise NativeWriteError('此 NTB 页面版本尚未验证原生图片写入')
     layout=n.grouped_pdf_page_records(events,buf) or n.mixed_grouped_pdf_page_records(events,buf)
     from formats.ne_paper_graph import paper_graph
@@ -32,8 +33,6 @@ def _page_refs(buf,root,events,count):
             refs=[(0,r['id'],r.get('page_index',0)) for r in layout['records']]
         elif signature:
             group,total=signature
-            template=n.document_paper_template(events,buf)
-            total=1 if n._known_single_sheet_paper(events,buf,total,records,template) else total
             refs=[(0,group,index) for index in range(total)]
         elif version>=19 and records and allocated<=len(records):
             refs=[(0,r['id'],0) for r in records]
@@ -97,7 +96,7 @@ def embed_images(data,pages,assets):
         z=struct.unpack_from('<Q',data,z)[0] if z else timestamp
         native[page].append((ident,state.get(ident,{}).get('z_index',z)))
     encoded={};image_sizes={}
-    import fitz
+    import pymupdf as fitz
     for digest,blob in assets.items():
         pixmap=fitz.Pixmap(blob)
         if not blob.startswith(b'\x89PNG\r\n\x1a\n') or pixmap.width<=0 or pixmap.height<=0:

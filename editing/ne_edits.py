@@ -4,6 +4,7 @@ from collections import OrderedDict
 from document_core import HistoryIndex
 from functools import cached_property
 import math,re
+import uuid
 from lxml import etree
 from PyQt6.QtCore import QPointF,Qt
 from PyQt6.QtGui import QPainterPath,QTransform,QColor,QPen
@@ -12,6 +13,68 @@ from editing.ne_inkcapture import stabilize_middle_point,CaptureFilter
 
 COLORS={'红':'#e53935','黄':'#e6b800','绿':'#198754','蓝':'#1976d2','黑':'#202124'}
 HIGHLIGHT_COLORS={'黄':'#fff600','绿':'#b9f6ca','蓝':'#80d8ff','粉':'#f8bbd0','橙':'#ffcc80'}
+
+
+class _StrokeSpatialIndex:
+    """Bounded coarse grid for erase candidates.
+
+    State lists are immutable after publication in EditModel. A cached entry
+    holds the list itself, so an id cannot be reused while the index is live.
+    """
+    CELL=128.
+    MAX_QUERY_CELLS=512
+
+    def __init__(self,strokes):
+        self.strokes=strokes
+        self.cells={}
+        self.wide=set()
+        for index,stroke in enumerate(strokes):
+            x0,y0,x1,y1=stroke.bounds
+            pad=(stroke.width/2 if stroke.outline is None else 0.)+\
+                (1.5 if not stroke.geometry_is_linear else 0.)
+            cells=self._cells(x0-pad,y0-pad,x1+pad,y1+pad)
+            if cells is None:
+                self.wide.add(index)
+                continue
+            for cell in cells:
+                self.cells.setdefault(cell,set()).add(index)
+
+    @classmethod
+    def _cells(cls,left,top,right,bottom,limit=None):
+        if not all(math.isfinite(v) for v in (left,top,right,bottom)):
+            return None
+        x0=math.floor(left/cls.CELL);x1=math.floor(right/cls.CELL)
+        y0=math.floor(top/cls.CELL);y1=math.floor(bottom/cls.CELL)
+        if (x1-x0+1)*(y1-y0+1)>(limit or cls.MAX_QUERY_CELLS):
+            return None
+        return ((x,y) for x in range(x0,x1+1) for y in range(y0,y1+1))
+
+    def candidates(self,left,top,right,bottom):
+        cells=self._cells(left,top,right,bottom)
+        if cells is None:
+            return range(len(self.strokes))
+        found=set(self.wide)
+        for cell in cells:
+            found.update(self.cells.get(cell,()))
+        return sorted(found)
+
+
+_SPATIAL_INDEX_CACHE=OrderedDict()
+_SPATIAL_INDEX_LIMIT=8
+
+
+def _stroke_spatial_index(strokes):
+    key=id(strokes)
+    cached=_SPATIAL_INDEX_CACHE.get(key)
+    if cached is not None and cached[0] is strokes:
+        _SPATIAL_INDEX_CACHE.move_to_end(key)
+        return cached[1]
+    index=_StrokeSpatialIndex(strokes)
+    _SPATIAL_INDEX_CACHE[key]=(strokes,index)
+    while len(_SPATIAL_INDEX_CACHE)>_SPATIAL_INDEX_LIMIT:
+        _SPATIAL_INDEX_CACHE.popitem(last=False)
+    return index
+
 
 @dataclass(frozen=True)
 class Stroke:
@@ -26,6 +89,7 @@ class Stroke:
     outline: tuple | None=None
     tape_pattern: int=3
     smart_interpolation: bool=False
+    shape_group: str | None=None
 
     @cached_property
     def bounds(self):
@@ -49,7 +113,7 @@ class Stroke:
     def __deepcopy__(self,memo):
         clone=Stroke(self.points,self.color,self.width,self.opacity,self.source_id,
                      self.tool,self.geometry_is_smoothed,self.geometry_is_linear,self.outline,
-                     self.tape_pattern,self.smart_interpolation)
+                     self.tape_pattern,self.smart_interpolation,self.shape_group)
         memo[id(self)]=clone
         return clone
 
@@ -255,6 +319,12 @@ class EditModel:
         self._compound=None
         self._erase_gesture=None
         self.smart_interpolation=False
+        self.coordinate_limit=None
+
+    def _validate_coordinates(self, strokes):
+        if self.coordinate_limit is not None:
+            from formats.ne_whiteboard import validate_stroke_bounds
+            for stroke in strokes:validate_stroke_bounds(stroke,self.coordinate_limit)
 
     @property
     def dirty(self):return self.token!=self.saved_token
@@ -288,14 +358,18 @@ class EditModel:
     def candidates(strokes,a,b,width,smooth):
         ax0=min(a[0],b[0]);ax1=max(a[0],b[0])
         ay0=min(a[1],b[1]);ay1=max(a[1],b[1])
-        for index,stroke in enumerate(strokes):
+        index=_stroke_spatial_index(strokes)
+        radius=width/2
+        for candidate in index.candidates(
+                ax0-radius,ay0-radius,ax1+radius,ay1+radius):
+            stroke=strokes[candidate]
             radius=width/2+(stroke.width/2 if stroke.outline is None else 0.)
             x0,y0,x1,y1=stroke.bounds
             # The smoothing filter can move a vertex by at most 1.5 units.
             padding=radius+(1.5 if smooth and not stroke.geometry_is_linear else 0.)
             if x1<ax0-padding or x0>ax1+padding or y1<ay0-padding or y0>ay1+padding:
                 continue
-            yield index,stroke,radius
+            yield candidate,stroke,radius
 
     @staticmethod
     def erase_whole(state,a,b,width,smooth=True,hits=None,erased=None):
@@ -326,6 +400,8 @@ class EditModel:
             erased.update(selected)
             selected=erased
         if not selected:return state,False
+        shape_groups={strokes[i].shape_group for i in selected if strokes[i].shape_group}
+        selected=selected|{i for i,s in enumerate(strokes) if s.shape_group in shape_groups}
         whole_ids={strokes[i].source_id for i in selected
                    if strokes[i].source_id is not None and strokes[i].source_id not in changed}
         output=[s for i,s in enumerate(strokes) if i not in selected and s.source_id not in whole_ids]
@@ -350,6 +426,37 @@ class EditModel:
         for index,stroke in enumerate(strokes):output.extend(replacements.get(index,[stroke]))
         return (output,changed),True
 
+    @staticmethod
+    def erase_path(state,points,width,smooth=True):
+        """Subtract one complete freehand path without replaying every segment."""
+        if not points:return state,False
+        from editing.ne_eraser import swept_outline,stroke_outline,subtract
+        strokes,changed=state
+        if len(points)==1 or all(point==points[0] for point in points[1:]):
+            eraser=swept_outline(points[0],points[0],width)
+            candidates=EditModel.candidates(strokes,points[0],points[0],width,smooth)
+        else:
+            path=QPainterPath(QPointF(*points[0]))
+            for point in points[1:]:path.lineTo(QPointF(*point))
+            eraser=stroke_outline(path,width)
+            found=set()
+            for a,b in zip(points,points[1:]):
+                found.update(index for index,_,_ in
+                             EditModel.candidates(strokes,a,b,width,smooth))
+            candidates=((index,strokes[index],0.) for index in sorted(found))
+        replacements={}
+        changed=set(changed)
+        for index,stroke,_ in candidates:
+            fragments=subtract(stroke,eraser,smooth)
+            if fragments is None:continue
+            replacements[index]=fragments
+            if stroke.source_id is not None:changed.add(stroke.source_id)
+        if not replacements:return state,False
+        output=[]
+        for index,stroke in enumerate(strokes):
+            output.extend(replacements.get(index,[stroke]))
+        return (output,changed),True
+
     @classmethod
     def apply(cls,state,op):
         if op['kind'] in ('move','delete','transform'):
@@ -369,7 +476,8 @@ class EditModel:
                           geometry_is_smoothed=bool(op.get('capture_smoothing')),
                           geometry_is_linear=bool(op.get('geometry_is_linear')),
                           outline=op.get('outline'),tape_pattern=op.get('tape_pattern',3),
-                          smart_interpolation=bool(op.get('smart_interpolation')))
+                          smart_interpolation=bool(op.get('smart_interpolation')),
+                          shape_group=op.get('shape_group'))
             return (state[0]+[stroke],set(state[1]))
         points=op['points']
         if op['mode']!='partial':
@@ -379,8 +487,18 @@ class EditModel:
             for a,b in zip([points[0]]+points[:-1],points):
                 state,_=cls.erase_whole(base,a,b,op['width'],op.get('erase_smoothing',True),hits,erased)
             return state
+        if op.get('_erase_combined_path'):
+            result,_=cls.erase_path(state,points,op['width'],op.get('erase_smoothing',True))
+            return result
+        start=op.get('tape_start')
+        auto_tape=bool(op.get('_auto_tape_only'))
         for index,(a,b) in enumerate(zip([points[0]]+points[:-1],points)):
-            start=op.get('tape_start')
+            if auto_tape and start is None:
+                tapes=([s for s in state[0] if s.tool=='tape'],set())
+                if tapes[0] and cls.erase_whole(
+                        tapes,a,b,op['width'],op.get('erase_smoothing',True))[1]:
+                    start=index
+                    op['tape_start']=start
             state,_=cls.erase(state,a,b,op['width'],op['mode'],op.get('erase_smoothing',True),
                               start is not None and index>=start)
         return state
@@ -400,11 +518,39 @@ class EditModel:
             op=dict(kind='transform',page=page,indices=indices,scale=scale,anchor=tuple(anchor))
         else:op=dict(kind='delete' if delete else 'move',page=page,indices=indices,dx=dx,dy=dy)
         result=self.apply(state,op)
+        if not delete:self._validate_coordinates(result[0][i] for i in indices)
         del self.history[self.cursor:]
         self.next_token+=1;self.history.append((self.next_token,op));self.cursor+=1
         self.cache[page]=result;self.cache.move_to_end(page)
         while len(self.cache)>8:self.cache.popitem(last=False)
         return True
+
+    def append_strokes(self,page,strokes,dx=0.,dy=0.):
+        """Paste an independent group without hiding any source native event."""
+        self.finish()
+        if not all(math.isfinite(v) for v in (dx,dy)):
+            raise ValueError('粘贴坐标无效')
+        groups={}
+        def copy_group(stroke):
+            key=(('shape',stroke.shape_group) if stroke.shape_group else
+                 ('native',stroke.source_id) if stroke.source_id is not None else None)
+            if key is not None:
+                if key not in groups:groups[key]=uuid.uuid4().hex
+                return groups[key]
+            return None
+        copies=tuple(replace(stroke,source_id=None,
+            shape_group=copy_group(stroke),
+            points=tuple((x+dx,y+dy) for x,y in stroke.points)) for stroke in strokes)
+        if not copies:return ()
+        self._validate_coordinates(copies)
+        previous,hidden=self.state(page)
+        first=len(previous)
+        states={page:(tuple(previous)+copies,frozenset(hidden))}
+        del self.history[self.cursor:]
+        self.next_token+=1
+        self.history.append((self.next_token,dict(kind='compound',page=None,states=states)))
+        self.cursor+=1;self.cache.clear()
+        return tuple(range(first,first+len(copies)))
 
     def begin(self,page,point,kind,width,color,mode,opacity=1.0,
               capture_smoothing=False,tool='pen',erase_smoothing=True,tape_pattern=3):
@@ -428,16 +574,17 @@ class EditModel:
             self.pending['_capture_filter']=CaptureFilter(self.pending['tool'],float(width))
         self.working=(list(base[0]),set(base[1]));self.pending_changed=False
         if kind=='erase':
+            # Erase gestures are collected as lightweight input paths. The
+            # expensive vector subtraction/deletion runs once on release.
+            self.pending['_deferred_erase']=True
+            self.pending['_erase_base']=base
             if mode=='partial':
-                tapes=([s for s in base[0] if s.tool=='tape'],set())
-                self.pending['tape_only']=bool(tapes[0] and self.erase_whole(tapes,point,point,width,erase_smoothing)[1])
-                self.pending['tape_start']=0 if self.pending['tape_only'] else None
-                self.working,self.pending_changed=self.erase(self.working,point,point,width,mode,erase_smoothing,self.pending['tape_only'])
+                self.pending['_auto_tape_only']=True
+                self.pending['tape_start']=None
+                if not any(stroke.tool=='tape' for stroke in base[0]):
+                    self.pending['_erase_combined_path']=True
             else:
-                self.pending['_erase_base']=base;self.pending['_erase_hits']=set()
-                self.pending['_erase_selected']=set();self.pending['whole_accumulate']=True
-                self.working,self.pending_changed=self.erase_whole(base,point,point,width,erase_smoothing,
-                    self.pending['_erase_hits'],self.pending['_erase_selected'])
+                self.pending['whole_accumulate']=True
 
     def transfer_selection(self,page,target,indices,dx=0.,dy=0.):
         """Move ink between stable page identities as one undoable operation."""
@@ -457,6 +604,7 @@ class EditModel:
                 points=tuple((x+dx,y+dy) for x,y in stroke.points)))
         states={page:(tuple(remaining),frozenset(hidden)),
                 target:(tuple(destination)+tuple(moved),frozenset(destination_changed))}
+        self._validate_coordinates(moved)
         del self.history[self.cursor:]
         self.next_token+=1
         self.history.append((self.next_token,dict(kind='transfer',page=page,target=target,states=states)))
@@ -482,17 +630,6 @@ class EditModel:
             op['_raw_previous']=previous
             op['_raw_last']=point
         op['points'].append(point)
-        if op['kind']=='erase':
-            if op['mode']=='partial':
-                if not op.get('tape_only'):
-                    tapes=([s for s in self.working[0] if s.tool=='tape'],set())
-                    if tapes[0] and self.erase_whole(tapes,previous,point,op['width'],op.get('erase_smoothing',True))[1]:
-                        op['tape_only']=True;op['tape_start']=len(op['points'])-1
-                self.working,touched=self.erase(self.working,previous,point,op['width'],op['mode'],op.get('erase_smoothing',True),op.get('tape_only',False))
-            else:
-                self.working,touched=self.erase_whole(op['_erase_base'],previous,point,
-                    op['width'],op.get('erase_smoothing',True),op['_erase_hits'],op['_erase_selected'])
-            self.pending_changed |= touched
 
     def finish(self):
         if not self.pending:return False
@@ -501,7 +638,13 @@ class EditModel:
             endpoint=op.get('_input_endpoint')
             if endpoint is not None:self.extend(endpoint,force=True)
             op.pop('_input_endpoint',None)
-            self.working=self.apply(self.working,op);self.pending_changed=True
+            result=self.apply(self.working,op)
+            self._validate_coordinates(result[0][-1:])
+            self.working=result;self.pending_changed=True
+        elif op['kind']=='erase':
+            result=self.apply(self.working,op)
+            self.pending_changed=result is not self.working
+            self.working=result
         changed=self.pending_changed
         if changed:
             # Sampling internals are transient and never stored in undo history.
@@ -509,8 +652,8 @@ class EditModel:
             op.pop('_raw_last',None)
             op.pop('_capture_filter',None)
             op.pop('_erase_base',None)
-            op.pop('_erase_hits',None)
-            op.pop('_erase_selected',None)
+            op.pop('_auto_tape_only',None)
+            op.pop('_deferred_erase',None)
             del self.history[self.cursor:]
             self.next_token+=1;self.history.append((self.next_token,op));self.cursor+=1
             self.cache[op['page']]=self.working

@@ -5,6 +5,7 @@ import struct
 from zipfile import ZipFile, BadZipFile
 
 from lxml import etree
+from formats.ne_schema_version import MODERN_PAGE_VERSIONS, NATIVE_PAPER_VERSIONS
 
 
 class NTBError(ValueError):
@@ -515,52 +516,6 @@ def _document_paper_template(events, buf, style_history):
     return None
 
 
-def _known_single_sheet_paper(events, buf, grouped_count, page_records, template):
-    """Special-case observed official A4 blank/dotted papers' 2->1 layout.
-
-    The official companion PDF for the provided NTB contains exactly ONE
-    sheet even though the internal type-3 range count equals 2. Do not apply
-    this override to other paper families or when the second sheet is inked.
-    """
-    if not (template and template.get('kind') in ('dotted', 'blank', 'ruled')
-            and grouped_count == 2 and len(page_records) == 1
-            and page_records[0].get('pdf') is None):
-        return False
-    # Only the observed original single-sheet template uses an extra
-    # (undisplayed) range slot. Rebuilt multi-sheet notes have a type-3
-    # terminator, and must never be collapsed back to one visible sheet.
-    kinds = [buf.data[e.field(4)] for _, e in events if e.field(4)]
-    old_paper = (kinds.count(3) == 1 and kinds.count(8) == 1
-                 and kinds.count(14) == 1 and kinds.count(1) >= 2)
-    compact_type = _compact_supported_paper_type(events, buf)
-    compact_paper = (compact_type is not None and kinds.count(3) == 1)
-    # Official spacing-1/3 empty notes use only [1, 3, 1, ...] events;
-    # settings change several times, while the type-3 record still stores an
-    # unused second range slot. This is DISPLAY normalization only. Do not
-    # grant edit/write permissions on the basis of this heuristic.
-    variable_pitch_paper = (kinds.count(3) == 1 and kinds[:2] == [1, 3]
-                            and all(kind in (1, 3) for kind in kinds)
-                            and len(list(_paper_styles(events, buf))) >= 2
-                            and template.get('kind') in ('ruled', 'dotted'))
-    if not (old_paper or compact_paper or variable_pitch_paper):
-        return False
-    if template.get('kind') == 'dotted' and not (variable_pitch_paper or compact_type == 'dotted' or _known_a4_dots_layout(events, buf)):
-        return False
-    if template.get('kind') == 'blank' and not (compact_type == 'blank' or _known_a4_blank_layout(events, buf)):
-        return False
-    if template.get('kind') == 'ruled' and not (variable_pitch_paper or compact_type == 'ruled' or _known_a4_ruled_layout(events, buf)):
-        return False
-    for _, event in events:
-        kind = buf.data[event.field(4)] if event.field(4) else -1
-        if kind in (15, 18, 22):
-            payload = payload_table(buf, event)
-            slot = 2 if kind == 22 else 0
-            pos = payload.field(slot) if payload else 0
-            if not pos or not buf.valid(pos, 12) or buf.u32(pos + 8) != 0:
-                return False
-    return True
-
-
 def walk_tables(buf):
     if not buf.valid(0, 4):
         raise NTBError('noteBundle is truncated')
@@ -625,7 +580,8 @@ def make_svg(path, has_pdf_background=False, progress=None, *, bundle=None, lazy
                           or mixed_grouped_pdf_page_records(events,buf))
     native_paper_layout = native_paper_page_records(events,buf,root_version)
     from formats.ne_paper_graph import paper_graph
-    paper_layout = paper_graph(events,buf,root_version)
+    paper_layout = (paper_graph(events,buf,root_version)
+                    or (native_paper_layout if root_version in MODERN_PAGE_VERSIONS else None))
     grouped_count = (len(grouped_pdf_layout['records'])
                      if grouped_pdf_layout else
                      len(native_paper_layout['records'])
@@ -643,7 +599,6 @@ def make_svg(path, has_pdf_background=False, progress=None, *, bundle=None, lazy
     # that every page owns a distinct event ID.  Using the latter layout
     # incorrectly collapsed ~21k strokes and ~200 images onto two pages.
     paper_template = document_paper_template(events,buf)
-    paper_onepage = _known_single_sheet_paper(events,buf,grouped_count,observed,paper_template)
     paper_signature = native_paper_range_signature(events,buf,root_version)
     grouped_paper = bool(observed and not any(p.get('pdf') is not None for p in observed)
                          and (grouped_count > len(observed) or paper_signature is not None
@@ -677,8 +632,9 @@ def make_svg(path, has_pdf_background=False, progress=None, *, bundle=None, lazy
     from formats.ne_native_text import text_records
     native_text = [] if simple_kinds else text_records(events, buf, grouped_page_indices if paper_layout else page_indices,
                                layer_states=layer_states)
-    declared_pages = (1 if paper_onepage else
-                      (grouped_count if grouped_paper else (len(layout) or grouped_count)))
+    # Native CreatePage counts allocated sheets, including blank ones. PDF
+    # export may trim a spare sheet; that does not change the NTB page model.
+    declared_pages = grouped_count if grouped_paper else (len(layout) or grouped_count)
     strokes, page_width, page_height = [], 595.0, 842.0
     dimensions = document_page_size(events, buf)
     if dimensions:
@@ -872,9 +828,6 @@ def make_svg(path, has_pdf_background=False, progress=None, *, bundle=None, lazy
                 w, h = struct.unpack_from('<2f', buf.data, pos)
                 if math.isfinite(w) and math.isfinite(h) and 100 < w < 5000 and 100 < h < 5000:
                     page_width, page_height = w, h
-    # Unknown table geometry must not overwrite the last document A4 setting.
-    if paper_onepage and dimensions:
-        page_width, page_height = dimensions
     for off, table in tables:
         if modern or (table.slots, table.osize) != (10, 40):
             continue
@@ -923,12 +876,21 @@ def make_svg(path, has_pdf_background=False, progress=None, *, bundle=None, lazy
                         viewBox=f'0 0 {page_width:.2f} {height:.2f}')
     svg.set('data-page-height', repr(page_height))
     svg.set('data-page-count', str(max_page + 1))
+    from formats.ne_whiteboard import layout_mode, WHITEBOARD
+    if layout_mode(structure=(buf,root,events)) == WHITEBOARD:
+        svg.set('data-whiteboard','1')
     svg.set('data-native-stroke-count',str(sum(bool(e.field(4)) and buf.data[e.field(4)]==15 for _,e in events)))
     # Native lined paper has no embedded PDF asset. Carry its presentation
     # hint into the GUI background layer, which is rendered behind ink.
     if not has_pdf_background:
         if paper_template:
             svg.set('data-paper-template', json.dumps(paper_template, separators=(',', ':')))
+    from formats.ne_template_pdf import document_template_pdf
+    template_pdf = document_template_pdf(events, buf)
+    if has_pdf_background and template_pdf is not None:
+        svg.set('data-template-pdf', json.dumps(template_pdf, separators=(',', ':')))
+        from formats.ne_template_pdf import template_page_layout
+        layout = template_page_layout(events, buf, layout, template_pdf)
     if layout:
         svg.set('data-pages', json.dumps(layout, separators=(',', ':')))
     for record in images:
@@ -1055,7 +1017,7 @@ def _compact_native_paper_type(events, buf, *, paper_size):
     """
     kinds = [buf.data[e.field(4)] for _, e in events
              if e.field(4) and buf.valid(e.field(4), 1)]
-    if kinds[:4] != [1, 3, 1, 1] or any(k not in (1, 3, 15, 17, 18, 22, 23, 24, 25, 32)
+    if kinds[:4] != [1, 3, 1, 1] or any(k not in (1, 3, 7, 8, 12, 13, 15, 17, 18, 22, 23, 24, 25, 28, 32)
                                             for k in kinds[4:]):
         return None
     # Checked lock/z-order edits do not change the paper family. Reject
@@ -1234,9 +1196,9 @@ def _known_a4_dots_layout(events, buf):
 
 
 def native_paper_range_signature(events, buf, root_version=None):
-    """Recognize two observed schema-20 *non-PDF* paper-range families.
+    """Recognize observed schema-20 *non-PDF* paper-range families.
 
-    (A) A range creator plus a type-3 terminal marker (Python.ntb).
+    (A) A range creator plus additional type-3 page creators (Python.ntb).
     (B) A single range creator with an initial type-8/type-14 paper-setting
         pair (the user's ruled-paper blank NTB). Both store sheet indices in
         native object refs as (author=0, group_id, zero_based_sheet_index).
@@ -1281,20 +1243,20 @@ def native_paper_range_signature(events, buf, root_version=None):
     dimensions=document_page_size(events,buf)
     if (template and template.get('kind')=='ruled' and dimensions
             and abs(dimensions[0]-567.)<.01 and abs(dimensions[1]-744.187561)<.01):
-        # Canonical rewritten Python ranges omit the old extra blank creator.
+        # Canonical rewritten ranges need no additional blank-page creator.
         return group,count
     # Official empty ruled-paper template, including after a legal one-sheet
     # save. Do not classify a normal PDF import as this family.
     kinds=[buf.data[e.field(4)] for _,e in events if e.field(4)]
     compact = _compact_supported_paper_type(events,buf)
-    if (compact and kinds.count(3)==1
-            and (count==2 or root_version==18)):
+    if compact and kinds.count(3)==1:
         return group,count
     # The supplied tape notebook has document-level blank paper metadata
     # without legacy SetPageBackground/ModifyPage events. Only the page model
     # is recognized here; native_paper_info separately checks the full schema.
     if (template and template.get('kind')=='blank' and dimensions
-            and kinds.count(3)==1 and all(k in (1,3,15,18,22,23,24,25,32) for k in kinds)):
+            and kinds.count(3)==1
+            and all(k in (1,3,7,8,12,13,15,17,18,22,23,24,25,28,32) for k in kinds)):
         return group,count
     if kinds.count(3)!=1 or kinds.count(8)!=1 or kinds.count(14)!=1:
         return None
@@ -1324,8 +1286,8 @@ def native_paper_range_signature(events, buf, root_version=None):
 
 
 def native_paper_page_records(events, buf, root_version=None):
-    """Resolve schema-18 range sheets and marker-created blank pages."""
-    if root_version!=18:
+    """Resolve range sheets and real marker-created pages by native identity."""
+    if root_version not in NATIVE_PAPER_VERSIONS:
         return None
     ranges=[]
     for _,event in events:

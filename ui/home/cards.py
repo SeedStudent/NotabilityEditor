@@ -120,7 +120,8 @@ class NotebookCard(QStyledItemDelegate):
             painter.fontMetrics().elidedText(path.stem,Qt.TextElideMode.ElideRight,round(title.width())))
         font.setPixelSize(11);font.setWeight(QFont.Weight.Normal);painter.setFont(font)
         painter.setPen(QColor('#8191a8'))
-        detail = path.suffix[1:].upper()+' · '+('笔记库' if entry.get('managed') else '外部文件')
+        detail = (entry.get('type_label','未知类型') + ' · '
+                  + path.suffix[1:].upper()+' · '+('笔记库' if entry.get('managed') else '外部文件'))
         if not wide:
             detail += ' · '+entry.get('category_name','未分类')+' · '+entry.get('when','历史记录')
         secondary = QRectF(left,rect.top()+35,max(1,right-left),18)

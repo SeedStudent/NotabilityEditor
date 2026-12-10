@@ -1,7 +1,7 @@
 """Content-sized editor buttons and a toolbar row that keeps every action visible."""
 from PyQt6.QtCore import QSize, QRect, Qt
 from PyQt6.QtGui import QFont, QFontMetrics, QIcon, QPalette
-from PyQt6.QtWidgets import (QWidget, QToolButton, QHBoxLayout, QGridLayout,
+from PyQt6.QtWidgets import (QWidget, QToolButton, QHBoxLayout, QGridLayout, QFrame, QLabel,
                              QSizePolicy, QStyle, QStyleOptionToolButton, QStylePainter)
 
 
@@ -118,3 +118,43 @@ class EditorToolRow(QWidget):
     def showEvent(self, event):
         super().showEvent(event)
         self.sync_layout()
+
+
+class ShortcutGuide(QFrame):
+    """Always-visible toolbar shortcut overview with word wrapping."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName('shortcutGuide')
+        self.setAccessibleName('工具栏快捷键总览')
+        self.setStyleSheet(
+            'QFrame#shortcutGuide {background:#f8fafc;border:1px solid #e2e8f0;'
+            'border-radius:7px;}'
+            'QLabel#shortcutGuideText {color:#64748b;background:transparent;'
+            'border:0;font-size:12px;padding:0;}'
+        )
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        row = QHBoxLayout(self)
+        row.setContentsMargins(10, 5, 10, 5)
+        row.setSpacing(0)
+        self.label = QLabel(self)
+        self.label.setObjectName('shortcutGuideText')
+        self.label.setWordWrap(True)
+        self.label.setTextFormat(Qt.TextFormat.PlainText)
+        self.label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self.label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        row.addWidget(self.label)
+
+    def set_items(self, items):
+        values = []
+        for shortcut, label in items:
+            value = (
+                f'{shortcut}\u00a0{label}'
+                if shortcut else f'{label}\u00a0（未设置）'
+            )
+            values.append(value)
+        text = '    '.join(values)
+        self.label.setText(text)
+        self.label.setToolTip(text)
+        self.setToolTip(text)

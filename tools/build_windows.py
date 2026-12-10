@@ -20,8 +20,13 @@ def main():
         raise SystemExit('Use the project Python 3.11 environment.')
     version = json.loads((root / 'VERSION_INFO.json').read_text('utf-8-sig'))['version']
     env = os.environ.copy()
-    env['PATH'] = os.pathsep.join([str(Path(sys.executable).parent), sys.base_prefix,
-                                 str(Path(os.environ['SystemRoot']) / 'System32'), os.environ['SystemRoot']])
+    onnx_capi = Path(sys.prefix) / 'Lib' / 'site-packages' / 'onnxruntime' / 'capi'
+    clean_path = [str(Path(sys.executable).parent), sys.base_prefix]
+    if onnx_capi.is_dir():
+        clean_path.append(str(onnx_capi))
+    clean_path.extend([str(Path(os.environ['SystemRoot']) / 'System32'),
+                       os.environ['SystemRoot']])
+    env['PATH'] = os.pathsep.join(clean_path)
     for key in ('PYTHONHOME', 'PYTHONPATH', 'QT_PLUGIN_PATH', 'QT_QPA_PLATFORM_PLUGIN_PATH'):
         env.pop(key, None)
     env.update(PYTHONUTF8='1', PYTHONIOENCODING='utf-8')

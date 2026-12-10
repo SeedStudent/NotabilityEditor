@@ -52,6 +52,21 @@ class InkSelectionIndex:
             self.boxes.append((x0-r,y0-r,x1+r,y1+r))
         self._groups={}
         self.rectangles=[_rect(box) for box in self.boxes]
+        self._cells=defaultdict(set);self._large=set()
+        for i,b in enumerate(self.boxes):
+            x0,y0,x1,y1=(math.floor(value/128) for value in b)
+            if (x1-x0+1)*(y1-y0+1)>256:self._large.add(i);continue
+            for x in range(x0,x1+1):
+                for y in range(y0,y1+1):self._cells[x,y].add(i)
+
+    def candidates(self,rect):
+        x0,y0,x1,y1=(math.floor(value/128) for value in
+                     (rect.left(),rect.top(),rect.right(),rect.bottom()))
+        if (x1-x0+1)*(y1-y0+1)>4096:return range(len(self.strokes))
+        result=set(self._large)
+        for x in range(x0,x1+1):
+            for y in range(y0,y1+1):result.update(self._cells.get((x,y),()))
+        return result
 
     def character_size(self,rect):
         near=rect.adjusted(-20,-20,20,20)
@@ -101,7 +116,8 @@ class InkSelectionIndex:
         return result
 
     def select(self,rect,mode,touches,outline,region=None):
-        hits={i for i,s in enumerate(self.strokes) if rect.intersects(self.rectangles[i]) and touches(s,rect)}
+        hits={i for i in self.candidates(rect)
+              if rect.intersects(self.rectangles[i]) and touches(self.strokes[i],rect)}
         if mode=='contained':
             return {i for i in hits if (region.contains(outline(self.strokes[i])) if region is not None
                                        else rect.contains(outline(self.strokes[i]).boundingRect()))}

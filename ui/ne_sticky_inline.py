@@ -41,7 +41,7 @@ class InlineEditor(QPlainTextEdit):
         (bx,by,bw,bh),_=notes.layout(style['arrow'],item['width'],item['height'])
         # takeWidget() can temporarily detach the canvas during document
         # replacement. Global mapping remains valid across that transition.
-        top_left=self.parentWidget().mapFromGlobal(canvas.mapToGlobal(QPoint(round((canvas.width()-dw)/2+(item['x']+bx)*dw/nw),
+        top_left=self.parentWidget().mapFromGlobal(canvas.mapToGlobal(QPoint(round(canvas.pageLeft(page)+(item['x']+bx)*dw/nw),
                          round(canvas.pageTop(page)+(item['y']+by)*dh/nh))))
         self.setGeometry(top_left.x(),top_left.y(),
                          max(40,round(bw*dw/nw)),max(40,round(bh*dh/nh)))

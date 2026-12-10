@@ -45,12 +45,26 @@ def resolve_page_order(events, buf, records):
         kind=event.field(4)
         if not kind or not buf.valid(kind,1) or buf.data[kind] not in (3,4,25):continue
         kind=buf.data[kind]
+        payload=n.payload_table(buf,event)
+        # Type-25 also removes/restores content-layer objects. In schema-24
+        # notes a collaborator's ink visibility can therefore carry a
+        # non-zero actor even though it does not modify page order. Ignore only
+        # that verified shape: slots 0/1 hold content visibility, while slots
+        # 2/3 (the page-removal/restore vectors) are empty.
+        if kind==25:
+            page_refs=[]
+            for slot in (2,3):
+                page_refs.extend(vector(payload,slot))
+            if not page_refs:
+                if (payload is None or payload.slots>4
+                        or any(payload.field(i) for i in range(4,payload.slots))):
+                    raise PageModelError('layer-state 事件包含未知扩展')
+                continue
         field=event.field(0)
         if not field or not buf.valid(field,8):raise PageModelError('页面操作缺少身份')
         actor,op=struct.unpack_from('<2I',buf.data,field)
         if actor or op in seen:raise PageModelError('多作者或重复页面操作尚未验证')
         seen.add(op)
-        payload=n.payload_table(buf,event)
         if kind==3:
             parent=reference(payload.field(0)) if payload and payload.field(0) else None
             count=n.field_u32(buf,payload,2) if payload else None

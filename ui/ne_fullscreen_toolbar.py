@@ -11,6 +11,12 @@ from ui.ne_style import style_menu
 from PyQt6.QtWidgets import QMenu
 
 
+def restore_editor_settings(layout, settings, guide, fallback_index):
+    guide_index = layout.indexOf(guide) if guide is not None else -1
+    index = guide_index if guide_index >= 0 else min(fallback_index, layout.count())
+    layout.insertWidget(index, settings)
+
+
 # Separate silhouettes and accent colours remain recognizable at a glance.
 TOOL_ART={
     'draw':('#2563eb','<path d="m5 18 1-5L17 2l5 5-11 11-6 1Zm2-6 5 5M15 4l5 5M3 22h15"/>'),
@@ -330,7 +336,9 @@ class FullscreenToolbar:
     def enter(self):
         settings=self.owner.editor_panel.settings;self.settings_minimum=settings.minimumWidth()
         self.settings_maximum=settings.maximumWidth();self.settings_height=settings.height()
-        self.owner.editor_panel.layout().removeWidget(settings);self.settings_scroll.setWidget(settings)
+        layout=self.owner.editor_panel.layout()
+        self.settings_layout_index=layout.indexOf(settings)
+        layout.removeWidget(settings);self.settings_scroll.setWidget(settings)
         self.settings_host=settings;self.configure_settings_layout();self.sync_settings();self.bar.show();self.sync_commands()
 
     def leave(self):
@@ -340,7 +348,12 @@ class FullscreenToolbar:
             self.configure_settings_layout(vertical=False)
             settings=self.settings_scroll.takeWidget();settings.setMinimumWidth(self.settings_minimum)
             settings.setMaximumWidth(self.settings_maximum);settings.setFixedHeight(self.settings_height)
-            self.owner.editor_panel.layout().addWidget(settings);settings.show();self.settings_host=None
+            restore_editor_settings(
+                self.owner.editor_panel.layout(),settings,
+                getattr(self.owner.editor_panel,'shortcut_guide',None),
+                self.settings_layout_index,
+            )
+            settings.show();self.settings_host=None
 
     def configure_settings_layout(self,vertical=None):
         if self.settings_host is None:return

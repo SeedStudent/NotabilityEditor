@@ -8,12 +8,14 @@ the nullable uint64 zIndex in type-23. Type-25 supports non-destructive hiding.
 import math
 import json
 from images.ne_image_resize import has_original_aspect
+from formats.ne_whiteboard import valid_native_image_rect
 
 PREFIX='native:'
 FIELDS=('x','y','width','height')
 
 class OfficialImageEdits:
-    def __init__(self, images):
+    def __init__(self, images, *, whiteboard=False):
+        self.whiteboard=bool(whiteboard)
         self.items={}
         self.original={}
         self.original_z={}
@@ -170,8 +172,7 @@ class OfficialImageEdits:
         item=self.item(page,identifier)
         if not item or item['locked']:return False
         values=(float(x),float(y),float(width),float(height))
-        if not all(math.isfinite(v) and abs(v)<=100000 for v in values):return False
-        if values[0]<0 or values[1]<0 or min(values[2:])<0.1:return False
+        if not valid_native_image_rect(*values,whiteboard=self.whiteboard):return False
         # Native events may have historical geometry transforms; preserve the
         # currently displayed ratio, not just the original type-22 base size.
         if not has_original_aspect(item['width'], item['height'],width,height):
@@ -187,7 +188,8 @@ class OfficialImageEdits:
     def transfer(self,page,target,identifier,x,y):
         item=self.item(page,identifier)
         if item is None or item['locked'] or target is None:return False
-        if not all(math.isfinite(v) and 0<=v<=100000 for v in (x,y)):return False
+        if not valid_native_image_rect(float(x),float(y),item['width'],item['height'],
+                                       whiteboard=self.whiteboard):return False
         if page==target:return self.move(page,identifier,x,y)
         info=self.items[int(identifier[len(PREFIX):])]
         info['page']=target

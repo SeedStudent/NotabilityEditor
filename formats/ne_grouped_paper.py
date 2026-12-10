@@ -16,13 +16,14 @@ import tempfile
 from core.ne_safecommit import replace_with_retry
 from zipfile import ZipFile
 import formats.ne_ntb as ntb
+from formats.ne_schema_version import NATIVE_PAPER_VERSIONS
 from formats.ne_native import Builder, NativeWriteError, build_bundle, read_structure
 
 class NativePaperError(NativeWriteError):
     pass
 
 PAGE_OBJECT_TYPES = frozenset((15, 18, 22))
-SAFE_EVENT_TYPES = frozenset((1, 3, 7, 8, 12, 13, 14, 15, 17, 18, 22, 23, 24, 25, 32))
+SAFE_EVENT_TYPES = frozenset((1, 3, 7, 8, 12, 13, 14, 15, 17, 18, 22, 23, 24, 25, 28, 32))
 # Type 18's command vector is in slot 5, rather than type 15's slot 9.
 POINTER_FIELDS = {15: (9,10,11,13), 18: (5,), 22: (10,12,13,15)}
 PAGE_FIELDS = {15: 0, 18: 0, 22: 2}
@@ -32,19 +33,16 @@ def native_paper_info(bundle):
     """Return original page count for a narrowly validated grouped-paper note."""
     b, root, events = read_structure(bundle)
     version = b.u16(root.field(7)) if root.field(7) else None
-    if version not in (18, 20) or root.slots != 8 or root.field(2):
-        raise NativePaperError('原生分组纸张只支持已验证的 schema-18/20 完整根表')
+    if version not in NATIVE_PAPER_VERSIONS or root.slots != 8 or root.field(2):
+        raise NativePaperError('原生分组纸张只支持已适配的 schema-18/20/22/23/24 完整根表')
     count = ntb.document_page_count(events,b)
     pages = ntb.page_records(events,b)
     layout=ntb.native_paper_page_records(events,b,version)
     signature=ntb.native_paper_range_signature(events,b,version)
     template=ntb.document_paper_template(events,b)
-    # Official empty A4 dots/blank/ruled: 2 range slots but one visible sheet.
-    # Normalize *only* that observed source form. Rebuilt files carry a
-    # standard type-3 terminator, so their range count is literal.
-    one_sheet=ntb._known_single_sheet_paper(events,b,count,pages,template)
-    visible_count=(1 if one_sheet else
-                   len(layout['records']) if layout else count)
+    # Count allocated sheets and real marker pages. An exported PDF may omit
+    # a blank tail; it must not determine this NTB's editable page count.
+    visible_count=len(layout['records']) if layout else count
     canonical_schema18=(version==18 and layout is not None
                         and layout.get('marker_count')==0
                         and sum(1 for _,event in events
@@ -54,6 +52,8 @@ def native_paper_info(bundle):
             or not (1<=visible_count<=10000)
             or any(p.get('pdf') is not None for p in pages)):
         raise NativePaperError('不是已知的原生纸张分组结构')
+    if layout and (layout.get('has_moves') or layout.get('deleted_references')):
+        raise NativePaperError('此原生纸张包含页面移动或删除历史，尚不能安全重建页面范围')
     # Validate every populated field in the new metadata-only blank family.
     if signature and template and template.get('kind')=='blank' and template.get('approximate'):
         from core.ne_bundle_compact import validate_bundle_schema
@@ -212,6 +212,8 @@ def remap_grouped_paper_bundle(data,plan,*,hidden=(),added=(),new_title=None):
     Object contents (point-vector bytes, embedded picture hashes, placements)
     are preserved; copies get fresh op IDs and envelopes. No source mutation.
     """
+    from formats.ne_whiteboard import validate_write_layout
+    validate_write_layout(data, page_plan=plan)
     count=native_paper_info(data)
     source_by_new=_mapped_sources(plan,count)
     # Native paper type-1 settings are document-wide. The UI guards this too,
@@ -220,13 +222,6 @@ def remap_grouped_paper_bundle(data,plan,*,hidden=(),added=(),new_title=None):
     check_buf,_,check_events=read_structure(data)
     source_template=ntb.document_paper_template(check_events,check_buf) or {}
     source_kind=source_template.get('kind','blank')
-    # The supplied Python notebook allocates all content sheets in its range.
-    # Its extra anchor-only CreatePage is a real trailing blank in Desktop,
-    # not a terminator. A rewritten range already allocates exactly len(plan).
-    dimensions=ntb.document_page_size(check_events,check_buf)
-    python_range=(source_kind=='ruled' and dimensions is not None
-                  and abs(dimensions[0]-567.)<.01
-                  and abs(dimensions[1]-744.187561)<.01)
     for spec in plan:
         if (spec.get('source') is None and spec.get('background_kind') is not None
                 and spec['background_kind'] != source_kind):
@@ -235,7 +230,6 @@ def remap_grouped_paper_bundle(data,plan,*,hidden=(),added=(),new_title=None):
     for new,old in enumerate(source_by_new):
         if old is not None:destinations[old].append(new)
     b,root,events=read_structure(data)
-    root_version=b.u16(root.field(7)) if root.field(7) else None
     original_state=ntb.native_image_event_state(events,b)
     original_by_id={b.u32(e.field(0)+4):e for _,e in events}
     kept_object_ids=set()
@@ -248,7 +242,7 @@ def remap_grouped_paper_bundle(data,plan,*,hidden=(),added=(),new_title=None):
                 kept_object_ids.add(b.u32(event.field(0)+4))
     from formats.ne_native_text import text_records
     known_text={x['event_id'] for x in text_records(events,b)}
-    text_slots={8:2,12:2,13:7}
+    text_slots={7:2,8:2,12:2,13:7,28:0}
     text_events={}
     for off,event in events:
         kind=data[event.field(4)]
@@ -284,38 +278,13 @@ def remap_grouped_paper_bundle(data,plan,*,hidden=(),added=(),new_title=None):
                     if not destinations[old]:continue
             if kind==3:
                 pt=ntb.payload_table(b,e)
-                if root_version==18:
-                    # Schema 18 marker pages are historical page nodes. A
-                    # structural save canonicalizes all visible pages into one
-                    # checked range whose count is exactly len(plan).
-                    if pt and ntb.field_u32(b,pt,2) is not None:
-                        existing.append(off)
-                    continue
-                anchor=pt.field(0) if pt else 0
-                if anchor and b.valid(anchor,12):
-                    old=b.u32(anchor+8)
-                    actor,owner,index=struct.unpack_from('<3I',data,anchor)
-                    if owner != ntb.native_paper_range_signature(events,b)[0]:
-                        # Schema-18 can append a second terminal marker that
-                        # anchors to the preceding marker event. It represents
-                        # page history, not another paper sheet. Preserve its
-                        # scalar reference because marker IDs are immutable.
-                        if (pt.slots!=1 or actor!=0 or index!=0
-                                or owner not in original_by_id):
-                            raise NativePaperError('页面终止标记包含未知事件锚点')
-                    else:
-                        target=destinations[old]
-                        if pt.slots==1 and actor==0 and old==count-1:
-                            if python_range:continue
-                            # Official native paper ends with one range
-                            # terminator referring to the LAST logical sheet.
-                            # Retarget it when the last source page changes.
-                            patches.append((anchor+8,len(plan)-1))
-                        elif not target:
-                            # Unknown page anchors must never be guessed.
-                            raise NativePaperError('未知页面锚点引用了已删除页面，已停止保存')
-                        else:
-                            patches.append((anchor+8,target[0]))
+                # native_paper_info proved every content object belongs to
+                # the range, so marker-created sheets are empty. Represent
+                # every page retained by the plan in the literal range count.
+                # A marker is another CreatePage, never a range terminator.
+                if pt and ntb.field_u32(b,pt,2) is not None:
+                    existing.append(off)
+                continue
             if kind==32:
                 keep,patch=_connector_keep(data,b,e,kept_object_ids,destinations)
                 if not keep:continue
@@ -327,25 +296,11 @@ def remap_grouped_paper_bundle(data,plan,*,hidden=(),added=(),new_title=None):
     patches.append((count_pos,len(plan)))
     # Keep root/vtable valid and rebuild just the pointer vector. Source bundle
     # is appended bit-for-bit; only explicitly checked scalar references change.
-    template=ntb.document_paper_template(events,b)
-    has_terminal=sum(data[e.field(4)]==3 for _,e in events)>=2
-    add_terminal=(root_version!=18 and template is not None and (template.get('kind') in ('dotted','blank') or
-                 (template.get('kind') == 'ruled' and (ntb._known_a4_ruled_layout(events,b)
-                  or ntb._compact_supported_paper_type(events,b) == 'ruled')))
-                 and not has_terminal
-                 and not (source_kind=='blank' and source_template.get('approximate')
-                          and ntb._compact_supported_paper_type(check_events,check_buf) is None
-                          and not ntb._known_a4_blank_layout(check_events,check_buf)
-                          and {check_buf.data[e.field(4)] for _,e in check_events if e.field(4)}<={1,3,15,18,22,23,24,25,32}))
-    # The native page-range terminator is an observed official schema-20
-    # convention. It makes a newly inserted blank second sheet distinct
-    # from the original "2 allocated / 1 visible" A4 dot/blank/ruled samples.
-    if add_terminal and len(plan)>10000:raise NativePaperError('页数超出原生范围编码')
     builder=Builder()
     builder.data=bytearray(data[:root.offset+root.osize])
     text_copy_count=sum(sum(ident==b.u32(e.field(0)+4) for ident in text_events.values())
                         for e,_,kind,_,_ in copies if kind==22)
-    event_count=len(existing)+len(copies)+text_copy_count+int(add_terminal)
+    event_count=len(existing)+len(copies)+text_copy_count
     vector=builder.vector(b'\0'*(4*event_count),event_count)
     builder.uoffset(root.field(6),vector)
     staged_copies=[]
@@ -365,11 +320,17 @@ def remap_grouped_paper_bundle(data,plan,*,hidden=(),added=(),new_title=None):
     # InsertString and formatting events and retarget that ownership too.
     from core.ne_bundle_schema import SCHEMA,PAYLOADS
     for old_block,new_block in block_copies:
-        for off,event in events:
-            if text_events.get(off)!=old_block:continue
+        owned=[event for off,event in events if text_events.get(off)==old_block]
+        copied_text_ids={}
+        for event in owned:
+            max_id+=1
+            if max_id>=2**32:raise NativePaperError('事件编号超过上限')
+            copied_text_ids[b.u32(event.field(0)+4)]=max_id
+        for event in owned:
             kind=data[event.field(4)];old_payload=ntb.payload_table(b,event)
-            max_id+=1;last_time+=1
-            env,ef=builder.table(6,{0:(struct.pack('<2I',0,max_id),4),1:(struct.pack('<Q',last_time),8),4:(bytes((kind,)),1),5:(b'\0'*4,4)})
+            last_time+=1
+            new_ident=copied_text_ids[b.u32(event.field(0)+4)]
+            env,ef=builder.table(6,{0:(struct.pack('<2I',0,new_ident),4),1:(struct.pack('<Q',last_time),8),4:(bytes((kind,)),1),5:(b'\0'*4,4)})
             builder.align(2);vt=builder.add(data[old_payload.vtable:old_payload.vtable+old_payload.vsize])
             while len(builder.data)%8!=old_payload.offset%8:builder.data.append(0)
             payload=builder.add(data[old_payload.offset:old_payload.offset+old_payload.osize])
@@ -377,24 +338,23 @@ def remap_grouped_paper_bundle(data,plan,*,hidden=(),added=(),new_title=None):
             builder.uoffset(ef[5],payload)
             ref=payload+old_payload.field(text_slots[kind])-old_payload.offset
             struct.pack_into('<2I',builder.data,ref,0,new_block)
+            # Character/paragraph anchors belong to the cloned InsertString/
+            # InsertChar operations. Leaving their old IDs strips formatting
+            # and checkbox history from an otherwise copied text box.
+            for slot in ({7:(0,),8:(0,),12:(0,1),13:(0,1),28:(1,)}[kind]):
+                original=old_payload.field(slot)
+                if original:
+                    actor,owner,index=struct.unpack_from('<3I',data,original)
+                    if actor or owner not in copied_text_ids:
+                        raise NativePaperError('复制文字含未知字符锚点，已停止保存')
+                    at=payload+original-old_payload.offset
+                    struct.pack_into('<3I',builder.data,at,0,copied_text_ids[owner],index)
             pointers=[]
             for slot,field_kind in enumerate(SCHEMA[PAYLOADS[kind]]):
                 field=old_payload.field(slot)
                 if field and field_kind[0]!='scalar':
                     pointers.append((payload+field-old_payload.offset,field+b.u32(field)))
             staged_copies.append((env,pointers))
-    terminal_offset=None
-    if add_terminal:
-        max_id+=1;last_time+=1
-        group=ntb.native_paper_range_signature(events,b)[0]
-        terminal_offset,terminal_fields=builder.table(6,{
-            0:(struct.pack('<2I',0,max_id),4),
-            1:(struct.pack('<Q',last_time),8),
-            4:(b'\x03',1),
-            5:(b'\0'*4,4),
-        })
-        terminal_payload,_=builder.table(1,{0:(struct.pack('<3I',0,group,len(plan)-1),4)})
-        builder.uoffset(terminal_fields[5],terminal_payload)
     builder.align(8)
     shift=len(builder.data)
     builder.add(data)
@@ -406,8 +366,6 @@ def remap_grouped_paper_bundle(data,plan,*,hidden=(),added=(),new_title=None):
     for i,(env,pointers) in enumerate(staged_copies,len(existing)):
         for field,target in pointers:builder.uoffset(field,target+shift)
         builder.uoffset(vector+4+i*4,env)
-    if terminal_offset is not None:
-        builder.uoffset(vector+4+4*(len(existing)+len(staged_copies)),terminal_offset)
     result=bytes(builder.data)
     # State events still target the old IDs. Fresh page copies must inherit
     # the effective lock/layer/visibility state instead of their type-22/15

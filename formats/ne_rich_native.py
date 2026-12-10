@@ -14,11 +14,15 @@ ALIGNMENT_TO_NATIVE={'left':1,'center':2,'right':3}
 DECORATOR_TO_NATIVE={'none':0,'bullet':1,'number':2,'check':3,'blockquote':4,'codeblock':5}
 
 def extra_count(style):
+    from images.ne_markdown_compat import require_compatible
+    require_compatible(style)
     blocks=style['rich']
     return (1+sum(bool(r['text']) for b in blocks for r in b['runs'])+len(blocks)
             +sum(b['list']=='check' for b in blocks)) if plain(blocks) else 0
 
 def write(builder,envelope,ref,image,z):
+    from images.ne_markdown_compat import require_compatible
+    require_compatible(image['sticky'])
     blocks=image['sticky']['rich'];validate(blocks)
     ident,target=envelope(22)
     table,slots=builder.table(21,{2:(struct.pack('<3I',*ref),4),3:(struct.pack('<2f',image['x'],image['y']),4),

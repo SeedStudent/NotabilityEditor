@@ -1,10 +1,11 @@
 """Resolve modern non-PDF notebooks containing several CreatePage ranges."""
 import struct
 import formats.ne_ntb as n
+from formats.ne_schema_version import MODERN_PAGE_VERSIONS
 
 
 def paper_graph(events, buf, version):
-    if version != 20:
+    if version not in MODERN_PAGE_VERSIONS:
         return None
     creations=[]
     ranges=0

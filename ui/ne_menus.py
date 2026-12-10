@@ -8,15 +8,18 @@ from PyQt6.QtWidgets import (QDialog,QVBoxLayout,QHBoxLayout,QLabel,QCheckBox,
 from ui.ne_style import MENU_STYLE,MENUBAR_STYLE,style_menu
 from ui.ne_ui import add_dialog_header,add_dialog_hint,add_dialog_divider
 from ui.ne_shortcuts import show_shortcuts
+from ui.ne_shortcut_data import default_bindings
 from ui.ne_toolbar import tool_icon
 from images.ne_image_toolbar_state import action_states
 from core.ne_updates import ISSUES_URL,GITEE_ISSUES_URL
+from editing.ne_selection import default_selection_mode
 
 
 FEEDBACK_LINKS=(
     ('GitHub 问题反馈',ISSUES_URL),
     ('Gitee 问题反馈',GITEE_ISSUES_URL),
 )
+DEFAULTS=default_bindings()
 
 
 def _feedback_open_failed(owner,url):
@@ -53,14 +56,19 @@ def add_help_actions(owner,help):
     owner.action(help,'关于 NotabilityEditor',lambda:show_about(owner))
 
 
+SELECTION_SHAPES=(('lasso','套索选择'),('rectangle','矩形选择'),('freehand','自由选择'))
+SELECTION_SHAPE_LABELS=dict(SELECTION_SHAPES)
+
 def apply_selection_preferences(owner,*,activate=False):
     mode=getattr(owner,'selection_mode','exact');shape=getattr(owner,'selection_shape','rectangle')
     canvas=getattr(owner,'canvas',None)
     if hasattr(canvas,'setSelectionOptions'):
         canvas.setSelectionOptions(mode=mode,shape=shape,pen=getattr(owner,'selection_pen',True),
                                    highlighter=getattr(owner,'selection_highlighter',True))
-    shape_label={'rectangle':'矩形','lasso':'自由套索'}[shape]
+    shape_label=SELECTION_SHAPE_LABELS[shape]
     mode_label={'ai':'本地 AI','smart':'字形归组','exact':'接触整笔','contained':'完整包含'}[mode]
+    for key,action in getattr(owner,'selection_shape_actions',{}).items():action.setChecked(key==shape)
+    for key,action in getattr(owner,'selection_mode_actions',{}).items():action.setChecked(key==mode)
     owner.editor_panel.selection_hint.setText(f'{shape_label} · {mode_label} · 四角缩放')
     owner.editor_panel.selection_hint.setToolTip('框内拖动移动；四角拖动等比缩放；Shift 追加；Alt 减选；Esc 取消')
     if activate:owner.select_tool('select')
@@ -73,19 +81,23 @@ def build_menus(owner):
     owner.new_note_action=owner.action(
         file,'新建笔记…',owner.create_new_note,'Ctrl+N')
     owner.new_note_action.setIcon(tool_icon('new_note'))
-    owner.new_note_action.setIconVisibleInMenu(False)
+    owner.new_note_action.setIconVisibleInMenu(True)
     owner.new_note_action.setToolTip('新建 NTB 笔记，选择纸张大小和空白、横线或点状底页（Ctrl+N）')
+    owner.new_whiteboard_action=owner.action(
+        file,'创建白板',owner.create_whiteboard)
+    owner.new_whiteboard_action.setIcon(tool_icon('shape'))
+    owner.new_whiteboard_action.setToolTip('创建白板：拖动平移，Ctrl+滚轮缩放，保存为 NTB')
     file.addAction(owner.open_action)
     owner.recent_menu=file.addMenu('最近打开')
     owner.recent_menu.aboutToShow.connect(lambda: refresh_recent_menu(owner))
     refresh_recent_menu(owner)
     file.addSeparator()
     import_menu=owner.import_menu=file.addMenu('导入')
-    owner.pdf_note_action=owner.action(import_menu,'从 PDF 导入…',owner.import_pdf_as_ntb,'Ctrl+Shift+N')
+    owner.pdf_note_action=owner.action(import_menu,'从 PDF 导入…',owner.import_pdf_as_ntb,DEFAULTS['pdf_note'])
     owner.pdf_note_action.setToolTip('仅支持 PDF：保留每页原始底图并创建可编辑的 NTB 笔记')
     export=file.addMenu('导出')
-    owner.export_pdf_action=owner.action(export,'导出为 PDF…',owner.export_to_pdf,'Ctrl+Shift+E')
-    owner.export_note_action=owner.action(export,'导出为 NOTE…',owner.export_to_note)
+    owner.export_pdf_action=owner.action(export,'导出为 PDF…',owner.export_to_pdf,DEFAULTS['export_pdf'])
+    owner.export_note_action=owner.action(export,'导出为 NOTE…',owner.export_to_note,DEFAULTS['export_note'])
     owner.export_note_action.setToolTip('NTB 转 NOTE 为实验性转换：背景及图片合成为 PDF，官方兼容性仍待验证')
     file.addSeparator()
     file.addActions([owner.save_action,owner.save_as_action])
@@ -97,7 +109,8 @@ def build_menus(owner):
         owner.select_tool('select');owner.canvas.selectAllInk()
     owner.select_all_action=owner.action(edit,'全选当前页笔迹',select_all)
     owner.select_all_action.setToolTip('选择当前页的全部笔迹；页面获得焦点时可按 Ctrl+A')
-    edit.addActions([owner.editor_panel.delete_action,owner.editor_panel.clear_action])
+    edit.addActions([owner.editor_panel.copy_ink_action,owner.editor_panel.paste_ink_action,
+                     owner.editor_panel.delete_action,owner.editor_panel.clear_action])
     owner.move_to_page_action=owner.action(edit,'移动到页面…',owner.move_selection_to_page)
     owner.move_to_page_action.setToolTip('将选中的图片或手写笔迹移动到指定页；也可直接拖动到另一页')
     for tool in ('select','image'):
@@ -117,7 +130,7 @@ def build_menus(owner):
     owner.selection_shape_actions={};owner.selection_mode_actions={}
     shapes=selection;algorithms=selection.addMenu('选取算法')
     for key,menu,choices,default in (
-            ('shape',shapes,(('lasso','自由形状'),('rectangle','矩形')),'rectangle'),
+            ('shape',shapes,SELECTION_SHAPES,'rectangle'),
             ('mode',algorithms,(('exact','接触即选整笔'),('contained','仅选完整包含'),('smart','字形归组补全'),('ai','本地 AI 补全（实验）')),'exact')):
         values=dict(choices);value=owner.color_settings.value('selection/'+key,default)
         if value not in values:value=default
@@ -128,13 +141,30 @@ def build_menus(owner):
             getattr(owner,'selection_'+key+'_actions')[code]=action
             def change(checked=False,k=key,v=code):
                 setattr(owner,'selection_'+k,v)
+                if k=='shape':
+                    remembered=owner.color_settings.value('selection/mode/'+v,default_selection_mode(v))
+                    owner.selection_mode=remembered if remembered in ('exact','contained','smart','ai') else default_selection_mode(v)
+                else:
+                    owner.color_settings.setValue('selection/mode/'+owner.selection_shape,v)
                 owner.color_settings.setValue('selection/'+k,v);owner.color_settings.sync()
                 apply_selection_preferences(owner,activate=True)
             action.triggered.connect(change)
+    shape=owner.selection_shape
+    # Retain the old shared rule for rectangle; the two freeform entries get
+    # their distinct v3 defaults until a per-shape preference is saved.
+    fallback=owner.selection_mode if shape=='rectangle' else default_selection_mode(shape)
+    owner.selection_mode=owner.color_settings.value('selection/mode/'+shape,fallback)
+    if owner.selection_mode not in owner.selection_mode_actions:owner.selection_mode=default_selection_mode(shape)
+    if not owner.color_settings.contains('selection/mode/rectangle'):
+        owner.color_settings.setValue('selection/mode/rectangle',
+            owner.color_settings.value('selection/mode','exact'))
     owner.selection_mode_actions['ai'].setToolTip('内置模型在本机 CPU 识别文字区域，补齐边界笔画；不上传笔记、不调用外部 AI')
     owner.selection_mode_actions['smart'].setToolTip('使用笔迹间距和字形大小归组；也可点击笔迹选取邻近字形，不运行 AI 模型')
     owner.selection_mode_actions['exact'].setToolTip('选取与矩形或套索接触的整条笔迹')
     owner.selection_mode_actions['contained'].setToolTip('仅选取完全位于矩形或套索内的笔迹')
+    owner.selection_shape_actions['lasso'].setToolTip('拖动绘制套索，松手闭合；默认仅选完整包含的笔迹')
+    owner.selection_shape_actions['rectangle'].setToolTip('拖动矩形框选笔迹')
+    owner.selection_shape_actions['freehand'].setToolTip('自由绘制边界，松手自动闭合；默认选中圈内或与边界相交的整条笔迹')
     included=selection.addMenu('包含的笔迹类型');owner.selection_filter_actions={}
     for key,label in (('pen','手写画笔'),('highlighter','荧光笔')):
         value=owner.color_settings.value('selection/'+key,True,type=bool)
@@ -162,7 +192,7 @@ def build_menus(owner):
     owner.last_action=owner.action(pages,'最后一页',lambda:owner.go_page(owner.page.maximum()))
     def focus_page():
         owner.read_toolbar.show();owner.page.setFocus();owner.page.selectAll()
-    owner.goto_action=owner.action(pages,'跳转到页码…',focus_page,'Ctrl+L')
+    owner.goto_action=owner.action(pages,'跳转到页码…',focus_page,DEFAULTS['goto'])
     view.addSeparator();view.addActions([
         owner.ink,owner.sampling_precision_action,owner.smart_interpolation_action,owner.enhance])
     owner.display_action=owner.action(view,'页面增强设置…',lambda:show_display_settings(owner))
@@ -171,6 +201,9 @@ def build_menus(owner):
     owner.gpu_action.setToolTip('可用时使用显卡绘制笔记；不兼容时自动使用软件绘制')
     from settings.ne_appsettings import show_application_info,show_registration
     settings=owner.menus['设置']
+    from settings.ne_update_preferences import show_update_preferences
+    owner.update_preferences_action=owner.action(settings,'更新与推送…',
+        lambda:show_update_preferences(owner))
     owner.recovery_action=owner.action(settings,'恢复未保存的笔记…',owner.recover_unsaved_note)
     owner.recovery_action.setToolTip('手动恢复本地快照，包括启动时选择不再提醒的快照')
     from ui.ne_diagnostic_settings import install_settings
@@ -186,7 +219,7 @@ def build_menus(owner):
 
     tools=owner.menus['工具'];tools.addActions(list(owner.tools.values()));tools.addSeparator()
     pictures=tools.addMenu('图片')
-    owner.insert_image_action=owner.action(pictures,'插入图片…',owner.insert_image,'Ctrl+Shift+I')
+    owner.insert_image_action=owner.action(pictures,'插入图片…',owner.insert_image,DEFAULTS['insert_image'])
     pictures.addSeparator()
     owner.image_status_action=pictures.addAction('图片状态：未选择')
     owner.image_status_action.setEnabled(False)
@@ -209,7 +242,7 @@ def build_menus(owner):
     # secondary settings row (like the eraser controls).  Do NOT allocate a
     # third top-level toolbar or a duplicate action that can drift out of sync.
     owner.insert_image_action.setIcon(tool_icon('image'))
-    owner.insert_image_action.setToolTip('插入图片（Ctrl+Shift+I）；默认在背景上一层，选中后拖动四角控制点缩放')
+    owner.insert_image_action.setToolTip('插入图片（'+DEFAULTS['insert_image']+'）；默认在背景上一层，选中后拖动四角控制点缩放')
     owner.editor_panel.bind_image_actions(owner)
     owner.defaults_action=owner.action(tools,'默认打开程序…',owner.show_default_settings)
     settings.addAction(owner.defaults_action)
@@ -328,8 +361,10 @@ def refresh_menu_state(owner):
     ready=bool(owner.prepared and not editing_busy)
     owner.pdf_note_action.setEnabled(not busy)
     if hasattr(owner,'new_note_action'):owner.new_note_action.setEnabled(not busy)
+    if hasattr(owner,'new_whiteboard_action'):owner.new_whiteboard_action.setEnabled(not busy)
     if hasattr(owner,'insert_image_action'):
         image_ready=bool(ready and owner.prepared.path.lower().endswith('.ntb')
+                         and not owner.prepared.write_error
                          and hasattr(owner.canvas,'image_layers'))
         owner.insert_image_action.setEnabled(image_ready)
         commands,locked=action_states(owner.canvas,image_ready)
@@ -369,25 +404,44 @@ def refresh_menu_state(owner):
         lock_action.setIcon(tool_icon('unlock' if locked else 'lock'))
         if native_selected and not commands['toggle_lock']:
             lock_action.setToolTip('该图片结构无法安全写回锁定状态')
-    editable=bool(ready and owner.prepared.path.lower().endswith('.ntb') and hasattr(owner.canvas,'edits'))
-    paged=bool(ready and hasattr(owner.canvas,'pageTop'))
-    owner.export_pdf_action.setEnabled(ready and not busy)
-    owner.export_note_action.setEnabled(bool(ready and not busy and owner.prepared.path.lower().endswith(('.note','.ntb'))))
+    editable=bool(ready and owner.prepared.path.lower().endswith('.ntb') and not owner.prepared.write_error and hasattr(owner.canvas,'edits'))
+    whiteboard=bool(getattr(owner.canvas,'is_whiteboard',False))
+    new_button=owner.reading_panel.new_note_button
+    new_action=owner.new_whiteboard_action if whiteboard else owner.new_note_action
+    if new_button.defaultAction() is not new_action:
+        previous=new_button.defaultAction()
+        new_button.setDefaultAction(new_action)
+        if previous is not None:new_button.removeAction(previous)
+    new_label='新建白板' if whiteboard else '新建笔记'
+    new_button.setText(new_label)
+    new_button.setAccessibleName(new_label)
+    canvas_ready=bool(ready and hasattr(owner.canvas,'pageTop'))
+    paged=bool(canvas_ready and not whiteboard)
+    owner.export_pdf_action.setEnabled(ready and not busy and not whiteboard)
+    owner.export_note_action.setEnabled(bool(ready and not busy and not whiteboard and owner.prepared.path.lower().endswith(('.note','.ntb'))))
     # Keep the toolbar shortcut and File > Export in sync throughout load/save.
-    owner.reading_panel.export_button.setEnabled(ready and not busy)
+    owner.reading_panel.export_button.setEnabled(ready and not busy and not whiteboard)
+    owner.reading_panel.export_button.setToolTip(
+        '白板请保存为 NTB；当前尚未提供白板范围裁剪导出'
+        if whiteboard else '导出当前笔记：PDF 或 NOTE（NTB → NOTE 为实验性）')
+    owner.page.parentWidget().setVisible(not whiteboard)
+    owner.whiteboard_mode_label.setVisible(whiteboard)
+    owner.page.setEnabled(paged)
+    owner.fit_action.setText('适应内容' if whiteboard else '适应宽度')
+    owner.fit_action.setToolTip('将白板内容居中显示' if whiteboard else '缩放至适应页面宽度')
     owner.open_action.setEnabled(not busy)
     owner.edit_toolbar.setEnabled(not editing_busy)
     owner.editor_panel.settings.setEnabled(editable)
     owner.save_action.setEnabled(editable)
     owner.save_as_action.setEnabled(editable and not busy)
     owner.select_all_action.setEnabled(editable)
-    for name,action in owner.tools.items():action.setEnabled(paged if name=='read' else image_ready if name in ('image','sticky') else editable)
+    for name,action in owner.tools.items():action.setEnabled(canvas_ready if name=='read' else image_ready if name in ('image','sticky') else editable)
     if hasattr(owner.editor_panel,'sticky_controls'):owner.editor_panel.sticky_controls.sync()
     for action in owner.shape_actions.values():action.setEnabled(editable)
     for action in (owner.zoom_in_action,owner.zoom_out_action,owner.fit_action):action.setEnabled(ready)
     for action in (owner.previous_action,owner.next_action,owner.first_action,owner.last_action,owner.goto_action):action.setEnabled(paged)
     for action in (owner.ink,owner.sampling_precision_action,owner.smart_interpolation_action,
-                   owner.enhance,owner.display_action):action.setEnabled(paged)
+                   owner.enhance,owner.display_action):action.setEnabled(canvas_ready)
     model=getattr(owner.canvas,'edits',None)
     owner.undo_action.setEnabled(bool(editable and model and model.can_undo))
     owner.redo_action.setEnabled(bool(editable and model and model.can_redo))
@@ -421,7 +475,7 @@ def show_about(owner):
     layout.setContentsMargins(26,24,26,22)
     layout.setSpacing(16)
     platform_name = 'macOS' if sys.platform == 'darwin' else ('Windows' if sys.platform == 'win32' else '桌面')
-    add_dialog_header(layout,'NotabilityEditor',f'版本 0.8.0-Beta · {platform_name} 本地笔记查看与编辑')
+    add_dialog_header(layout,'NotabilityEditor',f'版本 0.8.1-Beta · {platform_name} 本地笔记查看与编辑')
     add_dialog_divider(layout)
     info=QLabel('打开文件支持 NTB、NOTE；导入功能目前只支持 PDF，并创建可编辑的 NTB。\nNTB 支持画笔、荧光笔、页面管理及批量删除。\n'
                 '可导出带底图和笔迹的 PDF，也可导出 NOTE。')
@@ -454,35 +508,37 @@ def show_help(owner):
     tabs=QTabWidget(dialog)
     data=(
         ('文件',[
+            ('创建白板', '主页或文件 → 创建白板。保存为 NTB，可在官方客户端继续编辑；普通笔记仍使用原来的分页模式'),
             ('新建笔记', 'Ctrl+N · 选择 A4、信封、A5、B5、Legal、A3、DL/C5 等纸张和空白、横线、点状底页'),
             ('打开', 'Ctrl+O · 只打开 NTB 或 NOTE；拖入这两种文件也会直接打开'),
             ('最近打开', '文件 → 最近打开 保留最近 100 个笔记，主菜单显示 10 个，其余通过“更多最近文件”查看；失效路径可单独清理'),
-            ('导入 PDF', 'Ctrl+Shift+N · 拖入 PDF 或点击导入，生成可编辑 NTB，原 PDF 不变'),
-            ('保存', 'Ctrl+S 保存修改；Ctrl+Shift+S 另存为 NTB'),
-            ('导出 PDF', 'Ctrl+Shift+E · 保留页面背景、图片和可见笔迹'),
+            ('导入 PDF', DEFAULTS['pdf_note']+' · 拖入 PDF 或点击导入，生成可编辑 NTB，原 PDF 不变'),
+            ('保存', DEFAULTS['save']+' 保存修改；'+DEFAULTS['save_as']+' 另存为 NTB'),
+            ('导出 PDF', DEFAULTS['export_pdf']+' · 保留页面背景、图片和可见笔迹'),
             ('导出 NOTE', '原 NOTE 无损复制；NTB → NOTE 包含背景 PDF 和独立笔迹，仍属实验性转换'),
         ]),
         ('编辑',[
-            ('切换工具', 'B 画笔 · H 荧光笔 · G 图形 · E 橡皮擦 · S 选择 · V 阅读'),
+            ('切换工具', 'Ctrl+1 画笔 · Ctrl+2 荧光笔 · Ctrl+3 胶带 · Ctrl+4 图形 · Ctrl+5 橡皮擦 · Ctrl+6 选择 · Ctrl+7 图片 · Ctrl+8 便签 · Ctrl+9 阅读'),
             ('图形绘制', '拖动绘制直线、箭头、矩形、椭圆、三角形或菱形；Shift 约束角度或比例，Esc 取消。支持独立颜色、线宽及笔迹选择、移动和擦除'),
             ('自定义颜色', '画笔、荧光笔分别支持预设色与自定义 HEX 色值'),
             ('笔宽和预览', '两种工具最小笔宽 0.1；移动鼠标可预览实际笔尖大小'),
-            ('笔迹操作', 'Ctrl+Z 撤销 · Ctrl+Y / Ctrl+Shift+Z 回退 · Delete 删除选中笔迹'),
-            ('笔迹选取', '工具 → 选择 切换自由形状或矩形，以及接触整笔、完整包含、字形归组；Shift 追加，Alt 减选，Esc 取消'),
+            ('笔迹操作', DEFAULTS['undo']+' 撤销 · '+DEFAULTS['redo']+' 回退 · Delete 删除选中笔迹'),
+            ('笔迹选取', '工具 → 选择 切换套索、矩形或自由选择，以及接触整笔、完整包含、字形归组；Shift 追加，Alt 减选，Esc 取消'),
             ('笔迹缩放', '选中笔迹后拖动选框四角等比例放大或缩小；也可输入百分比并点击缩放。坐标与笔宽同步变化，Ctrl+Z 撤销'),
-            ('图片编辑', 'Ctrl+Shift+I 插入图片，选择工具拖动移动或拖动四角等比例缩放；主工具栏「图片」显示二级操作栏，可固定、解锁、调层级及删除（背景不可越过）'),
+            ('图片编辑', DEFAULTS['insert_image']+' 插入图片，选择工具拖动移动或拖动四角等比例缩放；主工具栏「图片」显示二级操作栏，可固定、解锁、调层级及删除（背景不可越过）'),
         ]),
         ('页面',[
             ('无缝衔接', '在页面菜单勾选或取消；开启后画笔、荧光笔和橡皮擦可连续跨页，一次操作可一次撤销'),
-            ('页面侧栏', 'Ctrl+Shift+P 显示/隐藏；右键缩略图进入页面操作'),
+            ('页面侧栏', DEFAULTS['sidebar']+' 显示/隐藏；右键缩略图进入页面操作'),
             ('粘贴', '可插入当前页之前或之后，也可覆盖当前页；Ctrl+V 默认插入后面'),
             ('批量删除', '点击「批量选择页面」，支持全选、取消全选、反选、删除所选'),
             ('批量快捷键', 'Ctrl+A 全选 · Ctrl+I 反选 · Delete 删除所选 · Esc 退出'),
             ('撤销', '批量删除作为一次编辑操作，Ctrl+Z 可整批恢复；至少保留一页'),
         ]),
         ('视图',[
-            ('缩放', 'Ctrl+= 放大 · Ctrl+- 缩小 · Ctrl+0 适应页面宽度'),
-            ('翻页', 'Alt+Left / Alt+Right · Ctrl+L 输入页码，再按 Enter 跳转'),
+            ('白板模式', 'Ctrl+9 阅读工具拖动平移，Ctrl+滚轮缩放，Ctrl+0 适应内容。白板不分页；当前保存为 NTB，尚未提供 PDF / NOTE 范围裁剪导出'),
+            ('缩放', 'Ctrl+= 放大 · Ctrl+- 缩小 · Ctrl+0 适应页面宽度 · Ctrl+滚轮向上放大、向下缩小'),
+            ('翻页', DEFAULTS['previous']+' 上一页 · '+DEFAULTS['next']+' 下一页 · '+DEFAULTS['goto']+' 输入页码，再按 Enter 跳转'),
             ('图像增强', '在「视图 → 页面增强设置」调节扫描页面柔和度'),
             ('只读限制', 'NOTE 仅可阅读；PDF 通过导入创建 NTB 后才能进行笔迹和页面编辑'),
         ]),

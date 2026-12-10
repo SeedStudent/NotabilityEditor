@@ -97,7 +97,7 @@ class ConnectorHandle(QToolButton):
         vertices=route_points(start,end,route_style['path'],self.direction,snap[1] if snap else None)
         viewport=self.actions.parentWidget();offset=c.mapTo(viewport,QPoint())
         dw,dh=c.draw_sizes[page];nw,nh=c.editPageSize(page)
-        def screen(p):return QPointF(offset.x()+(c.width()-dw)/2+p[0]*dw/nw,offset.y()+c.pageTop(page)+p[1]*dh/nh)
+        def screen(p):return QPointF(offset.x()+c.pageLeft(page)+p[0]*dw/nw,offset.y()+c.pageTop(page)+p[1]*dh/nh)
         preview=self.actions.connector_preview;preview.setGeometry(viewport.rect())
         preview.points=(screen(start),screen(end),item['sticky']['color'],bool(snap),
                         (screen(edge[0]),screen(edge[1])) if edge else None,

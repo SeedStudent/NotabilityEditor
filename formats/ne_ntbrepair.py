@@ -63,7 +63,7 @@ def repair_generated_ntb(input_ntb, output_ntb):
         work=Path(d)
         pdf=work/'source.pdf'
         pdf.write_bytes(pdf_bytes)
-        from fitz import open as fitzopen
+        from pymupdf import open as fitzopen
         with fitzopen(pdf) as document:
             if document.page_count != len(pages):
                 raise RepairNotPossible('PDF 底图页数和笔记页面数不一致。')

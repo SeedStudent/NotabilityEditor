@@ -204,7 +204,7 @@ class PageWarmup(QObject):
         self.completed.append(page)
         del self.completed[:-16]
         if pair is not None and self.view and self.view[0]<=page<=self.view[1]:
-            c.update(QRectF((c.width()-width)/2,c.pageTop(page),width,height).toAlignedRect())
+            c.update(QRectF(c.pageLeft(page),c.pageTop(page),width,height).toAlignedRect())
 
     def close(self,*_):
         if self.closed:return

@@ -55,7 +55,10 @@ def write_pdf(canvas,prepared,target,progress=lambda current,total:None,cancelle
         for page,index in enumerate(canvas.pdf_pages):
             if index is not None:
                 original=canvas.document.pagePointSize(index)
-                sizes[page]=_safe_point_size((original.width(),original.height()))
+                rotation=(canvas.page_layout[page].get('pdf_rotation',0)
+                          if getattr(canvas,'page_layout',None) else 0)
+                dimensions=(original.height(),original.width()) if rotation in (90,270) else (original.width(),original.height())
+                sizes[page]=_safe_point_size(dimensions)
     if not sizes:raise ValueError('没有可导出的页面')
     fd,temp=tempfile.mkstemp(prefix='.nv-export-',suffix='.pdf',dir=output.parent)
     os.close(fd)
@@ -64,7 +67,7 @@ def write_pdf(canvas,prepared,target,progress=lambda current,total:None,cancelle
         writer=QPdfWriter(str(temp))
         writer.setResolution(144)
         writer.setTitle(Path(prepared.path).stem)
-        writer.setCreator('NotabilityEditor 0.8.0-Beta')
+        writer.setCreator('NotabilityEditor 0.8.1-Beta')
         writer.setPageMargins(QMarginsF(0,0,0,0),QPageLayout.Unit.Point)
         def page_size(w,h):
             # ExactMatch avoids snapping close sizes to a standard paper format.

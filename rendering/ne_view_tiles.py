@@ -62,6 +62,8 @@ def render_tile(job):
 
 def freeze_save_thumbnail(canvas):
     """GUI-thread capture; worker owns the detached raster and scene values."""
+    if getattr(canvas,'is_whiteboard',False):
+        return {'whiteboard_png':canvas.thumbnailBytes()}
     c=canvas;page=0;w,h=c.sizes[page];size=QSize(600,max(1,round(600*h/w)))
     background=c._render_page(page,size,background_only=True).copy()
     source=c.edits.page_key(page) if hasattr(c.edits,'page_key') else page
@@ -84,6 +86,8 @@ def freeze_save_thumbnail(canvas):
 
 
 def render_save_thumbnail(job):
+    if 'whiteboard_png' in job:
+        return job['whiteboard_png']
     from rendering.ne_mixed_layers import paint_native_scene
     image=job['background'];painter=QPainter(image);snapshot=job['snapshot']
     target=QRectF(image.rect());nw,nh=snapshot.context.dimensions
@@ -319,7 +323,7 @@ class ViewTiles(QObject):
         if request[0]=='thumbnail':
             self.thumbnail_requests.pop(request,None);self.thumbnail_ready.emit(page);return
         w,h=c.draw_sizes[page]
-        c.update(QRectF((c.width()-w)/2,c.pageTop(page),w,h).toAlignedRect())
+        c.update(QRectF(c.pageLeft(page),c.pageTop(page),w,h).toAlignedRect())
 
     def close(self,*_):
         if self.closed:return

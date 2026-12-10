@@ -41,7 +41,7 @@ class ConnectorActions(QFrame):
         page=c.selected_image[0];x,y,w,h=model.body(item)
         dw,dh=c.draw_sizes[page];nw,nh=c.editPageSize(page);offset=c.mapTo(self.parentWidget(),QPoint())
         ex=x+r['x']*w;ey=y+r['y']*h
-        px=offset.x()+(c.width()-dw)/2+(x+w/2+ex)/2*dw/nw
+        px=offset.x()+c.pageLeft(page)+(x+w/2+ex)/2*dw/nw
         py=offset.y()+c.pageTop(page)+(y+h/2+ey)/2*dh/nh
         bounds=self.parentWidget().rect().adjusted(6,6,-6,-6)
         self.move(max(6,min(round(px-self.width()/2),bounds.right()-self.width())),max(6,min(round(py-self.height()-12),bounds.bottom()-self.height())))

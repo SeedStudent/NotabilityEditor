@@ -64,13 +64,17 @@ def char_format(r):
     if r.get('link'):
         f.setAnchor(True);f.setAnchorHref(r['link'])
         if not f.fontUnderline():f.setFontUnderline(True)
-        if r['color'].lower() in ('#171a20','#202124'):f.setForeground(QColor('#2563eb'))
     return f
 
 def document(style):
-    from images.ne_markdown import restore_document
+    from images.ne_markdown_render import restore_document
     restored=restore_document(style)
     if restored is not None:return restored
+    return document_from_blocks(style)
+
+
+def document_from_blocks(style):
+    """Build semantic rich text without importing Markdown display restoration."""
     doc=SafeDocument();doc.setDocumentMargin(0)
     font=QFont('Arial');font.setPointSizeF(style['size']*72/96);doc.setDefaultFont(font)
     blocks=style.get('rich') or [dict(runs=[base_run(style,t)],heading=0,align=style['alignment'],list='none') for t in style['text'].split('\n')]
@@ -149,7 +153,7 @@ def _block_runs(block,style,kind,heading):
         if f.verticalAlignment()==QTextCharFormat.VerticalAlignment.AlignSuperScript:r['sup']=True
         elif f.verticalAlignment()==QTextCharFormat.VerticalAlignment.AlignSubScript:r['sub']=True
         if f.isAnchor() and f.anchorHref():
-            r['link']=f.anchorHref();r['underline']=True;r['color']=style['color']
+            r['link']=f.anchorHref();r['underline']=True
         if heading:r['size']=HEADINGS[heading];r['bold']=True
         elif r.get('code'):r['size']=float(style['size'])
         runs.append(r)
@@ -236,7 +240,7 @@ def scan_inline(text):
             if text[i]=='[':
                 close=text.find('](',i+1,end);rp=text.find(')',close+2,end) if close>=0 else -1
                 if close>=0 and rp>=0:
-                    items.append((i,1,flags,True));walk(i+1,close,dict(flags,link=True));items.append((close,rp+1-close,flags,True));i=rp+1;continue
+                    items.append((i,1,flags,True));walk(i+1,close,dict(flags,link=text[close+2:rp]));items.append((close,rp+1-close,flags,True));i=rp+1;continue
             if text[i]=='*':
                 j=text.find('*',i+1,end)
                 if j>i+1:
@@ -289,7 +293,8 @@ def _extract_source(doc,style):
         elif bf.intProperty(QTextFormat.Property.BlockQuoteLevel)>0:
             kind='blockquote'
         elif listing:
-            indent=max(0,min(7,listing.format().indent()))
+            indent=listing.format().indent()
+            if not 0<=indent<=7:raise ValueError('列表缩进最多 7 级')
             if bf.marker() in (QTextBlockFormat.MarkerType.Checked,QTextBlockFormat.MarkerType.Unchecked):
                 kind='check';checked=bf.marker()==QTextBlockFormat.MarkerType.Checked
             elif listing.format().style() in (QTextListFormat.Style.ListDecimal,QTextListFormat.Style.ListLowerAlpha,QTextListFormat.Style.ListUpperAlpha):kind='number'
@@ -319,7 +324,8 @@ def extract(doc,style):
         elif bf.intProperty(QTextFormat.Property.BlockQuoteLevel)>0:
             kind='blockquote'
         elif listing:
-            indent=max(0,min(7,listing.format().indent()))
+            indent=listing.format().indent()
+            if not 0<=indent<=7:raise ValueError('列表缩进最多 7 级')
             if bf.marker() in (QTextBlockFormat.MarkerType.Checked,QTextBlockFormat.MarkerType.Unchecked):
                 kind='check';checked=bf.marker()==QTextBlockFormat.MarkerType.Checked
             elif listing.format().style() in (QTextListFormat.Style.ListDecimal,QTextListFormat.Style.ListLowerAlpha,QTextListFormat.Style.ListUpperAlpha):kind='number'
@@ -341,7 +347,7 @@ def extract(doc,style):
             if f.verticalAlignment()==QTextCharFormat.VerticalAlignment.AlignSuperScript:r['sup']=True
             elif f.verticalAlignment()==QTextCharFormat.VerticalAlignment.AlignSubScript:r['sub']=True
             if f.isAnchor() and f.anchorHref():
-                r['link']=f.anchorHref();r['underline']=True;r['color']=style['color']
+                r['link']=f.anchorHref();r['underline']=True
             if heading:r['size']=HEADINGS[heading];r['bold']=True
             elif r.get('code'):r['size']=float(style['size'])
             runs.append(r)
@@ -382,8 +388,8 @@ def source_for(style,doc):
     blocks=extract(doc,style)
     saved=style.get('markdown')
     if saved and saved.get('rich_hash')==blocks_hash(blocks):
-        from images.ne_markdown import restore_document,snapshot
+        from images.ne_markdown_render import restore_document,snapshot
         original=restore_document(style)
         if original is None or snapshot(original)==snapshot(doc):return saved['source']
-    from images.ne_markdown import serialize
+    from images.ne_markdown_codec import serialize
     return serialize(doc,style)

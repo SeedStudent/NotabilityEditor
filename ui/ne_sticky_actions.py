@@ -149,7 +149,7 @@ class StickyActions(ImageActions):
         page=c.selected_image[0];dw,dh=c.draw_sizes[page];nw,nh=c.editPageSize(page)
         offset=c.mapTo(viewport,QPoint())
         (bx,by,bw,bh),_=notes.layout(item['sticky']['arrow'],item['width'],item['height'])
-        rect=QRectF(offset.x()+(c.width()-dw)/2+(item['x']+bx)*dw/nw,
+        rect=QRectF(offset.x()+c.pageLeft(page)+(item['x']+bx)*dw/nw,
                     offset.y()+c.pageTop(page)+(item['y']+by)*dh/nh,bw*dw/nw,bh*dh/nh)
         bounds=viewport.rect().adjusted(6,6,-6,-6);visible=rect.intersected(QRectF(bounds))
         if visible.isEmpty() or bounds.width()<self.width() or bounds.height()<self.height():self.hide();return

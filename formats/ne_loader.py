@@ -10,6 +10,7 @@ from zipfile import ZipFile
 from lxml import etree
 import formats.ne_ntb
 import core.ne_core
+from formats.ne_note_kind import read_note_kind
 
 
 class LoadCancelled(Exception):
@@ -32,6 +33,8 @@ class PreparedNote:
     page_access_result: object = None
     compatibility_result: object = None
     native_stroke_count: int | None = None
+    write_error: str = ''
+    note_kind: str = 'unknown'
 
     def cleanup(self):
         if self.temp_dir:
@@ -81,15 +84,34 @@ def prepare_note(path, progress=lambda value, message: None, cancelled=lambda: F
     report(0, '正在读取文件…')
     extension = Path(path).suffix.lower()
     if extension == '.pdf':
-        return PreparedNote(path, b'<svg xmlns="http://www.w3.org/2000/svg" data-page-count="1"/>', 1, 1, pdf_path=path)
+        return PreparedNote(path, b'<svg xmlns="http://www.w3.org/2000/svg" data-page-count="1"/>',
+                            1, 1, pdf_path=path, note_kind='pdf')
     if extension not in ('.ntb','.note'):
         raise ValueError('支持 .ntb、.note 和 .pdf 文件')
     temp_dir = None
     try:
         compatibility = None
+        write_error = ''
         if extension == '.ntb':
+            from formats.ne_native import read_structure, NativeWriteError
+            from formats.ne_schema_version import NATIVE_WRITE_VERSIONS
+            from formats.ne_whiteboard import validate_write_layout
+            with ZipFile(path) as archive:
+                bundle = archive.read('noteBundle')
+            structure = read_structure(bundle)
+            buf, root, _ = structure
+            version_field = root.field(7)
+            version = buf.u16(version_field) if version_field and buf.valid(version_field, 2) else None
+            if root.slots != 8 or root.field(2) or version not in NATIVE_WRITE_VERSIONS:
+                write_error = f'NTB 结构版本 {version} 尚未支持编辑'
+            else:
+                try:
+                    validate_write_layout(bundle, structure=structure)
+                except NativeWriteError as exc:
+                    write_error = str(exc)
             from formats.ne_compatibility import repair_on_open
-            compatibility = repair_on_open(path, cancelled=cancelled)
+            if not write_error:
+                compatibility = repair_on_open(path, cancelled=cancelled)
         with ZipFile(path) as archive:
             if extension == '.note':
                 session = next((n for n in archive.namelist() if n.endswith('Session.plist')), None)
@@ -117,7 +139,8 @@ def prepare_note(path, progress=lambda value, message: None, cancelled=lambda: F
                             output.write(chunk)
                     report(100,'包含背景与图片的 NOTE 已就绪')
                     return PreparedNote(path,etree.tostring(svg),float(sizes[0][0]),
-                                        float(sizes[0][1]),pdf_path,temp_dir)
+                                        float(sizes[0][1]),pdf_path,temp_dir,
+                                        note_kind='paged')
                 from formats.ne_note import read_note
                 svg,w,h,pdf_members = read_note(archive,session,report)
                 pdf_path = None
@@ -140,7 +163,8 @@ def prepare_note(path, progress=lambda value, message: None, cancelled=lambda: F
                                     merged.insert_pdf(original)
                             merged.save(pdf_path)
                 report(100,'笔记已就绪')
-                return PreparedNote(path,etree.tostring(svg),w,h,pdf_path,temp_dir,path)
+                return PreparedNote(path,etree.tostring(svg),w,h,pdf_path,temp_dir,
+                                    path,note_kind='paged')
             pdfs = []
             for member in archive.namelist():
                 if member.lower().endswith('.pdf'):
@@ -175,6 +199,8 @@ def prepare_note(path, progress=lambda value, message: None, cancelled=lambda: F
             result.lazy_ink = lazy_ink or None
             result.native_stroke_count=int(svg.get('data-native-stroke-count','0'))
             result.compatibility_result = compatibility
+            result.write_error = write_error
+            result.note_kind = read_note_kind(path)
             return result
     except BaseException:
         if temp_dir:

@@ -14,6 +14,7 @@ window.TabletEditor.start = () => {
   const inkPrefs = { pen: { color: '#273d55', width: 2.5 }, pencil: { color: '#273d55', width: 1.5 }, highlight: { color: '#eccd66', width: 2.5 }, marker: { color: '#356ce6', width: 5 } };
   let persistTimer = 0, toastTimer = 0, pinch = null, touchGesture = false, activePenId = null;
   const contacts = new Map(), imageCache = new Map();
+  const selectionModes = {lasso:'contained',rectangle:'exact',freehand:'exact'};
   const page = () => note.pages[pageIndex];
   let homeView, editorBaseline = null, lastDraftContent = null;
   function activeCategory(){return homeView.activeCategory();}
@@ -85,7 +86,11 @@ window.TabletEditor.start = () => {
       const ep=saved.toolPreferences?.eraser;
       if([12,24,44].includes(ep?.size))eraserSize=ep.size;
       if(['whole','partial'].includes(ep?.mode))eraseMode=ep.mode;
-      if(['lasso','rectangle'].includes(saved.toolPreferences?.selection?.shape))shape=saved.toolPreferences.selection.shape;
+      if(['lasso','rectangle','freehand'].includes(saved.toolPreferences?.selection?.shape))shape=saved.toolPreferences.selection.shape;
+      for(const key of Object.keys(selectionModes)){
+        const mode=saved.toolPreferences?.selection?.modes?.[key];
+        if(['exact','contained'].includes(mode))selectionModes[key]=mode;
+      }
       if(['pen','pencil','marker'].includes(saved.toolPreferences?.penStyle))penStyle=saved.toolPreferences.penStyle;
       ({color,width}=inkPrefs.pen);
     }
@@ -107,7 +112,7 @@ window.TabletEditor.start = () => {
     if(note.backend&&editorBaseline){const content=noteContent(note);note.backend.dirty=content!==noteContent(editorBaseline);if(note.backend.dirty&&content!==lastDraftContent){note.backend.editToken=uid();lastDraftContent=content;}}
     note.updated=Date.now();
     try {
-      TabletLibrary.write({schema:1,notes,categories,libraryFilter,currentId:notes.some(n=>n.id===note.id)?note.id:null,settings,toolPreferences:{ink:inkPrefs,penStyle,eraser:{size:eraserSize,mode:eraseMode},selection:{shape}}});
+      TabletLibrary.write({schema:1,notes,categories,libraryFilter,currentId:notes.some(n=>n.id===note.id)?note.id:null,settings,toolPreferences:{ink:inkPrefs,penStyle,eraser:{size:eraserSize,mode:eraseMode},selection:{shape,modes:selectionModes}}});
       $('save-status').textContent=note.backend?.dirty?'自动快照 · 待写入 NTB':'NTB · 已保存';$('save-status').dataset.error='false';return true;
     }catch{$('save-status').textContent='本地缓存失败 · 请勿关闭';$('save-status').dataset.error='true';return false;}
   }
@@ -211,7 +216,9 @@ window.TabletEditor.start = () => {
     ox.clearRect(0,0,W,H);
     if (live) drawStroke(ox,live);
     if (action?.kind==='select' && polygon.length) {
-      ox.beginPath();ox.moveTo(...polygon[0]);for(const p of polygon.slice(1))ox.lineTo(...p);ox.closePath();ox.fillStyle='#386ceb0d';ox.fill();ox.strokeStyle='#4e86f2';ox.lineWidth=1.4/zoom;ox.setLineDash([5/zoom,4/zoom]);ox.stroke();ox.setLineDash([]);
+      ox.beginPath();ox.moveTo(...polygon[0]);for(const p of polygon.slice(1))ox.lineTo(...p);
+      if(action.shape!=='freehand'){ox.closePath();ox.fillStyle='#386ceb0d';ox.fill('nonzero');}
+      ox.strokeStyle='#4e86f2';ox.lineWidth=1.4/zoom;ox.setLineDash([5/zoom,4/zoom]);ox.stroke();ox.setLineDash([]);
     } else {
       const im=tool==='image'?page().images[selectedImage]:null;
       const b=im?{x:im.x,y:im.y,r:im.x+im.w,b:im.y+im.h}:selectionBounds(); if(!b)return;
@@ -277,17 +284,14 @@ window.TabletEditor.start = () => {
     }
     page().strokes=result;scheduleDraw(true);
   }
-  function inside(p,poly){let yes=false;for(let i=0,j=poly.length-1;i<poly.length;j=i++){const a=poly[i],b=poly[j];if(((a[1]>p[1])!==(b[1]>p[1]))&&(p[0]<(b[0]-a[0])*(p[1]-a[1])/(b[1]-a[1])+a[0]))yes=!yes;}return yes;}
-  function selectPolygon(poly){
-    const result=new Set();
-    for(const s of page().strokes){let total=0,hit=0;const pts=s.points;if(pts.length===1){if(inside(pts[0],poly))result.add(s.id);continue;}
-      // Arc-length weighting keeps sparse long strokes from dominating through a bounding-box hit.
-      for(let i=1;i<pts.length;i++){const a=pts[i-1],b=pts[i],len=Math.hypot(b[0]-a[0],b[1]-a[1]);const n=Math.max(1,Math.ceil(len/4));for(let j=0;j<n;j++){const t=(j+.5)/n;total+=len/n;if(inside([a[0]+(b[0]-a[0])*t,a[1]+(b[1]-a[1])*t],poly))hit+=len/n;}}
-      if(total?hit/total>=.6:inside(pts[0],poly))result.add(s.id);
-    }return result;
-  }
   function distanceContacts(){const p=[...contacts.values()];return Math.hypot(p[0].x-p[1].x,p[0].y-p[1].y);}
-  function cancelAction(){if(action?.before&&['move','erase','image-move','image-scale'].includes(action.kind)){note.pages[pageIndex]=JSON.parse(action.before);} action=null;live=null;polygon=[];overlay.classList.remove('dragging');drawPage();}
+  function cancelAction(){
+    const canceledSelection=action?.kind==='select'?action.originalSelection:null;
+    if(action?.before&&['move','erase','image-move','image-scale'].includes(action.kind))note.pages[pageIndex]=JSON.parse(action.before);
+    action=null;live=null;polygon=[];overlay.classList.remove('dragging');
+    if(canceledSelection){selected=canceledSelection;showSelection();}
+    drawPage();
+  }
   overlay.addEventListener('pointerdown',e=>{
     if(e.button!==0 && !(e.pointerType==='pen'&&e.button===5))return;
     if(e.pointerType==='touch'){
@@ -309,9 +313,9 @@ window.TabletEditor.start = () => {
       if(im&&!im.locked){action={kind:scale?'image-scale':'image-move',id:e.pointerId,start:p,before:snapshot(),original:{x:im.x,y:im.y,w:im.w,h:im.h}};overlay.classList.add('dragging');}
       drawOverlay();return;
     }
-    if(effective==='lasso'||effective==='rectangle'){
-      if(b&&p[0]>=b.x&&p[0]<=b.r&&p[1]>=b.y&&p[1]<=b.b){action={kind:'move',id:e.pointerId,start:p,before:snapshot(),original:page().strokes.filter(s=>selected.has(s.id)).map(s=>({id:s.id,points:s.points.map(p=>p.slice())}))};overlay.classList.add('dragging');}
-      else{const previous=e.shiftKey?new Set(selected):new Set();resetSelection();polygon=[[p[0],p[1]]];action={kind:'select',id:e.pointerId,start:p,previous,shape:effective};}scheduleDraw();return;
+    if(['lasso','rectangle','freehand'].includes(effective)){
+      if(b&&!e.shiftKey&&!e.altKey&&p[0]>=b.x&&p[0]<=b.r&&p[1]>=b.y&&p[1]<=b.b){action={kind:'move',id:e.pointerId,start:p,before:snapshot(),original:page().strokes.filter(s=>selected.has(s.id)).map(s=>({id:s.id,points:s.points.map(p=>p.slice())}))};overlay.classList.add('dragging');}
+      else{const originalSelection=new Set(selected),previous=e.shiftKey||e.altKey?new Set(selected):new Set();resetSelection();polygon=[[p[0],p[1]]];action={kind:'select',id:e.pointerId,start:p,last:p,length:0,previous,originalSelection,subtract:e.altKey,shape:effective,mode:selectionModes[effective]};}scheduleDraw();return;
     }
     action={kind:effective==='eraser'?'erase':'draw',id:e.pointerId,before:snapshot(),previous:p};
     if(action.kind==='erase')erase(p);else{resetSelection();live={id:uid(),tool:effective==='highlight'?'highlight':'pen',brush:effective==='highlight'?'pen':effective,color,width:effective==='highlight'?width*6:width,points:[p]};scheduleDraw();}
@@ -334,6 +338,7 @@ window.TabletEditor.start = () => {
         scheduleDraw(true);
       }
       else if(action.kind==='select'){
+        action.length+=Math.hypot(p[0]-action.last[0],p[1]-action.last[1]);action.last=p;
         if(action.shape==='rectangle'){const a=action.start;polygon=[[a[0],a[1]],[p[0],a[1]],[p[0],p[1]],[a[0],p[1]]];}
         else{const prev=polygon.at(-1);if(Math.hypot(p[0]-prev[0],p[1]-prev[1])>=1/zoom)polygon.push([p[0],p[1]]);}
       }else if(action.kind==='move'){const dx=p[0]-action.start[0],dy=p[1]-action.start[1];for(const original of action.original){const s=page().strokes.find(s=>s.id===original.id);s.points=original.points.map(q=>[q[0]+dx,q[1]+dy,q[2]]);}scheduleDraw(true);}
@@ -347,8 +352,13 @@ window.TabletEditor.start = () => {
     const a=action;
     if(a.kind==='draw'&&live){const p=local(e),last=live.points.at(-1);if(Math.hypot(p[0]-last[0],p[1]-last[1])>.1)live.points.push(p);page().strokes.push(live);live=null;}
     if(a.kind==='select'){
-      selected=new Set([...a.previous,...(polygon.length>=3?selectPolygon(polygon):[])]);
-      if(polygon.length<3){const p=local(e);const hit=[...page().strokes].reverse().find(s=>s.points.some((q,i)=>pointSegment(p,s.points[Math.max(0,i-1)],q)<7/zoom+s.width/2));if(hit)selected.add(hit.id);}
+      const p=local(e);a.length+=Math.hypot(p[0]-a.last[0],p[1]-a.last[1]);
+      if(a.shape==='rectangle'){polygon=[[a.start[0],a.start[1]],[p[0],a.start[1]],[p[0],p[1]],[a.start[0],p[1]]];}
+      else if(polygon.at(-1)[0]!==p[0]||polygon.at(-1)[1]!==p[1])polygon.push([p[0],p[1]]);
+      let hits;
+      if(a.length<=2/zoom){const hit=TabletSelection.click(page().strokes,p,6/zoom);hits=new Set(hit===undefined?[]:[hit]);}
+      else hits=TabletSelection.select(page().strokes,polygon,a.mode);
+      selected=a.subtract?new Set([...a.previous].filter(id=>!hits.has(id))):new Set([...a.previous,...hits]);
       showSelection();if(!selected.size)toast('未圈中笔迹，可以扩大圈选范围');
     }
     action=null;polygon=[];overlay.classList.remove('dragging');drawPage();if(a.before)commit(a.before);
@@ -362,13 +372,14 @@ window.TabletEditor.start = () => {
     if(next==='pen')next=penStyle;
     if(['pen','pencil','marker'].includes(next))penStyle=next;
     cancelAction();if(inkPrefs[tool])inkPrefs[tool]={color,width};tool=next;if(inkPrefs[tool])({color,width}=inkPrefs[tool]);
-    document.querySelectorAll('[data-tool]').forEach(b=>{const active=b.id==='selection-tool'?['lasso','rectangle'].includes(tool):b.dataset.tool==='pen'?['pen','pencil','marker'].includes(tool):b.dataset.tool===tool;b.classList.toggle('active',active);b.setAttribute('aria-pressed',String(active));});
-    $('ink-options').hidden=!inkPrefs[tool];$('selection-menu').hidden=!['lasso','rectangle'].includes(tool);$('eraser-options').hidden=tool!=='eraser';$('hand-options').hidden=tool!=='hand';$('image-options').hidden=tool!=='image';
+    document.querySelectorAll('[data-tool]').forEach(b=>{const active=b.id==='selection-tool'?['lasso','rectangle','freehand'].includes(tool):b.dataset.tool==='pen'?['pen','pencil','marker'].includes(tool):b.dataset.tool===tool;b.classList.toggle('active',active);b.setAttribute('aria-pressed',String(active));});
+    $('ink-options').hidden=!inkPrefs[tool];$('selection-menu').hidden=!['lasso','rectangle','freehand'].includes(tool);$('eraser-options').hidden=tool!=='eraser';$('hand-options').hidden=tool!=='hand';$('image-options').hidden=tool!=='image';
     document.querySelector('[data-tool="pen"] use').setAttribute('href',`#i-${penStyle}`);
-    overlay.classList.toggle('hand',tool==='hand');const names={pen:'画笔',pencil:'铅笔',marker:'标记笔',highlight:'荧光笔',eraser:'橡皮擦',lasso:'自由形状 · 画圈选取笔迹',rectangle:'矩形 · 拖动框选笔迹',image:'图片 · 插入、移动与缩放',hand:'漫游 · 拖动画布'};$('input-hint').textContent=names[tool]+(settings.penOnly?' · 手指漫游':' · 鼠标 / 手写笔均可操作');if(!['lasso','rectangle'].includes(tool))resetSelection();syncInkOptions();drawPage();saveSoon();
+    overlay.classList.toggle('hand',tool==='hand');const names={pen:'画笔',pencil:'铅笔',marker:'标记笔',highlight:'荧光笔',eraser:'橡皮擦',lasso:'套索选择',rectangle:'矩形选择',freehand:'自由选择',image:'图片',hand:'漫游'};$('input-hint').textContent=names[tool];if(!['lasso','rectangle','freehand'].includes(tool))resetSelection();syncInkOptions();drawPage();saveSoon();
   }
   document.querySelectorAll('[data-tool]').forEach(b=>b.onclick=()=>setTool(b.id==='selection-tool'?shape:b.dataset.tool));
-  function syncSelectionOptions(){document.querySelectorAll('[data-shape]').forEach(x=>{x.classList.toggle('chosen',x.dataset.shape===shape);x.setAttribute('aria-pressed',String(x.dataset.shape===shape));});$('selection-tool').querySelector('use').setAttribute('href',shape==='lasso'?'#i-lasso':'#i-rect');}
+  function syncSelectionOptions(){document.querySelectorAll('[data-shape]').forEach(x=>{x.classList.toggle('chosen',x.dataset.shape===shape);x.setAttribute('aria-pressed',String(x.dataset.shape===shape));});$('selection-tool').querySelector('use').setAttribute('href',shape==='rectangle'?'#i-rect':'#i-lasso');$('selection-mode').value=selectionModes[shape];}
+  $('selection-mode').onchange=e=>{cancelAction();selectionModes[shape]=e.target.value;saveSoon();};
   document.querySelectorAll('[data-shape]').forEach(b=>b.onclick=()=>{shape=b.dataset.shape;syncSelectionOptions();setTool(shape);saveSoon();});
   document.querySelectorAll('[data-color]').forEach(b=>b.onclick=()=>chooseInkColor(b.dataset.color));$('custom-color').oninput=e=>chooseInkColor(e.target.value);
   document.querySelectorAll('[data-width]').forEach(b=>b.onclick=()=>chooseWidth(Number(b.dataset.width)));

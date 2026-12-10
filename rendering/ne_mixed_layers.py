@@ -1,6 +1,7 @@
 """One native z-order for pictures, text blocks and ink, shared by screen/PDF."""
 from dataclasses import replace
 from collections import OrderedDict
+from copy import deepcopy
 import json
 from PyQt6.QtCore import QRectF
 from zipfile import ZipFile
@@ -13,6 +14,94 @@ from editing.ne_inksmooth import smooth_svg_path
 
 # Unsaved annotations sit above every persisted uint64 native layer.
 NEW_INK_LAYER=2**64
+BOARD_SVG_CHUNK_SIZE=16
+BOARD_SVG_RENDERER_BYTES=48*1024*1024
+BOARD_SVG_RENDERER_ENTRIES=1024
+
+
+def _whiteboard_svg_metadata(c,data):
+    """Index immutable source paths without decoding them on every frame."""
+    cache=getattr(c,'_board_svg_metadata',None)
+    if cache is None:c._board_svg_metadata=cache={}
+    value=cache.get(data)
+    if value is not None:return value
+    node=etree.fromstring(data)
+    bounds=c._ink_render_bounds.get(data)
+    if bounds is None:
+        prepared=node.get('data-prepared-bounds')
+        if prepared:control,_=json.loads(prepared)
+        else:
+            _,path=next(svg_paths((data,),0,c.note_height))
+            rect=path.controlPointRect()
+            control=(rect.left(),rect.top(),rect.right(),rect.bottom())
+        pad=max(2.,float(node.get('stroke-width',2))*2)
+        bounds=(control[0]-pad,control[1]-pad,control[2]+pad,control[3]+pad)
+        c._ink_render_bounds[data]=bounds
+    value=(int(node.get('data-event-id',0)),int(node.get('data-z-index',0)),
+           bounds,node.get('data-tool'))
+    cache[data]=value
+    return value
+
+
+def _whiteboard_svg_run(c,painter,paths,box):
+    """Stable z-ordered chunks survive pans/zooms within a bounded cache."""
+    cache=getattr(c,'_board_svg_renderers',None)
+    if cache is None:c._board_svg_renderers=cache=OrderedDict()
+    if not cache:c._board_svg_renderer_bytes=0
+    for start in range(0,len(paths),BOARD_SVG_CHUNK_SIZE):
+        chunk=tuple(paths[start:start+BOARD_SVG_CHUNK_SIZE])
+        key=(c.ink_smoothing,chunk)
+        stored=cache.get(key)
+        if stored is None:
+            boxes=[_whiteboard_svg_metadata(c,data)[2] for data in chunk]
+            bounds=(min(b[0] for b in boxes),min(b[1] for b in boxes),
+                    max(b[2] for b in boxes),max(b[3] for b in boxes))
+        else:bounds=stored[2]
+        if (bounds[2]<box.left() or bounds[0]>box.right()
+                or bounds[3]<box.top() or bounds[1]>box.bottom()):continue
+        if stored is None:
+            root=etree.Element('svg',xmlns='http://www.w3.org/2000/svg',
+                               viewBox='0 0 612 792',width='612',height='792')
+            for data in chunk:root.append(deepcopy(_whiteboard_svg_node(c,data)))
+            encoded=etree.tostring(root)
+            renderer=QSvgRenderer(encoded)
+            cost=len(encoded)
+            if cost<=BOARD_SVG_RENDERER_BYTES:
+                cache[key]=(renderer,cost,bounds)
+                c._board_svg_renderer_bytes+=cost
+                while (c._board_svg_renderer_bytes>BOARD_SVG_RENDERER_BYTES
+                       or len(cache)>BOARD_SVG_RENDERER_ENTRIES):
+                    _,old=cache.popitem(last=False)
+                    c._board_svg_renderer_bytes-=old[1]
+        else:
+            renderer=stored[0]
+            cache.move_to_end(key)
+        renderer.setViewBox(box)
+        renderer.render(painter,box)
+
+
+def _whiteboard_svg_node(c, data, node=None):
+    """Immutable paths are decoded/smoothed once, outside repeated frames."""
+    cache=getattr(c,'_board_svg_nodes',None)
+    if cache is None:
+        c._board_svg_nodes=cache=OrderedDict()
+        c._board_svg_node_bytes=0
+    key=(data,c.ink_smoothing)
+    node=cache.get(key)
+    if node is not None:
+        cache.move_to_end(key)
+        return node
+    if node is None:node=etree.fromstring(data)
+    if c.ink_smoothing and node.get('data-tool')!='tape' and node.get('data-render-smoothed')!='1':
+        node.set('d',smooth_svg_path(node.get('d',''),float(node.get('stroke-width',2))))
+        node.set('data-render-smoothed','1')
+    cost=len(data)+len(node.get('d',''))*2
+    if cost<=24*1024*1024:
+        cache[key]=node;c._board_svg_node_bytes+=cost
+        while c._board_svg_node_bytes>24*1024*1024:
+            old_key,old=cache.popitem(last=False)
+            c._board_svg_node_bytes-=len(old_key[0])+len(old.get('d',''))*2
+    return node
 
 
 def collect_layers(ink,native_text,local_ink,note_height,cancelled=lambda:False):
@@ -79,7 +168,7 @@ def z_value(c,ident,fallback=0):
     return int(item['raw'].get('data-z-index',fallback)) if item else fallback
 
 
-def scene(c,page,include_ink=True,include_text=True,*,static=False,defer_svg=False):
+def scene(c,page,include_ink=True,include_text=True,*,static=False,defer_svg=False,stable_svg=False):
     entries=[]
     source=c.edits.page_key(page) if hasattr(c.edits,'page_key') else page
     background=c.edits.specs[source].get('background_source') if hasattr(c.edits,'specs') else page
@@ -111,6 +200,12 @@ def scene(c,page,include_ink=True,include_text=True,*,static=False,defer_svg=Fal
                     z=z_value(c,ident,NEW_INK_LAYER) if ident is not None else NEW_INK_LAYER
                     shifted=(stroke if not delta else
                              replace(stroke,points=tuple((x,y+delta) for x,y in stroke.points)))
+                    if getattr(c,'is_whiteboard',False):
+                        visible=c.whiteboardVisibleRect()
+                        x0,y0,x1,y1=shifted.bounds
+                        pad=max(2.,shifted.width*2)
+                        if (x1+pad<visible.left() or x0-pad>visible.right()
+                                or y1+pad<visible.top() or y0-pad>visible.bottom()):continue
                     entries.append((z,ident if ident is not None else index,'stroke',shifted))
             else:
                 paths=c.ink.get(owner,()) if owner==source else [data for o,data in c.spill_ink.get(source,()) if o==owner]
@@ -120,10 +215,24 @@ def scene(c,page,include_ink=True,include_text=True,*,static=False,defer_svg=Fal
                         # them on the raster worker, outside paintEvent.
                         entries.append((0,0,'svg-bytes',data))
                         continue
-                    el=etree.fromstring(data);ident=int(el.get('data-event-id',0))
+                    if getattr(c,'is_whiteboard',False):
+                        ident,z,bounds,_=_whiteboard_svg_metadata(c,data)
+                        if stable_svg:
+                            entries.append((z_value(c,ident,z),ident,'board-svg',data))
+                        else:
+                            # Hit testing and existing scene consumers retain
+                            # their public ('svg', XML element) contract.
+                            visible=c.whiteboardVisibleRect()
+                            if (bounds[2]<visible.left() or bounds[0]>visible.right()
+                                    or bounds[3]<visible.top() or bounds[1]>visible.bottom()):continue
+                            entries.append((z_value(c,ident,z),ident,'svg',_whiteboard_svg_node(c,data)))
+                        continue
+                    else:el=etree.fromstring(data)
+                    ident=int(el.get('data-event-id',0))
                     z=z_value(c,ident,int(el.get('data-z-index',0)))
                     entries.append((z,ident,'svg',el))
-        if active and c.edits.pending['kind']=='draw' and c.edits.pending['points']:
+        if (active and c.edits.pending['kind']=='draw' and c.edits.pending['points']
+                and not c.edits.pending.get('_shape_paths')):
             op=c.edits.pending
             z=NEW_INK_LAYER+1
             entries.append((z,0,'stroke',Stroke(
@@ -136,7 +245,7 @@ def scene(c,page,include_ink=True,include_text=True,*,static=False,defer_svg=Fal
 
 
 def paint_native_scene(c,painter,page,target,include_ink=True,include_text=True,*,entries=None,reveal_tape=False,source_page=None):
-    if entries is None:entries=scene(c,page,include_ink,include_text)
+    if entries is None:entries=scene(c,page,include_ink,include_text,stable_svg=getattr(c,'is_whiteboard',False))
     if not entries:return
     nw,nh=c.editPageSize(page)
     source=(source_page if source_page is not None else
@@ -144,16 +253,35 @@ def paint_native_scene(c,painter,page,target,include_ink=True,include_text=True,
     painter.save()
     archive=None
     svg_root=None
+    svg_nodes=[]
     def flush_svg():
         nonlocal svg_root
-        if svg_root is not None:
+        if svg_root is not None or svg_nodes:
             painter.setRenderHint(painter.RenderHint.Antialiasing,True)
-            QSvgRenderer(etree.tostring(svg_root)).render(painter,QRectF(0,0,nw,nh))
+            box = c.whiteboardVisibleRect() if getattr(c,'is_whiteboard',False) else QRectF(0,0,nw,nh)
+            if getattr(c,'is_whiteboard',False):
+                _whiteboard_svg_run(c,painter,svg_nodes,box)
+                svg_nodes.clear()
+            else:QSvgRenderer(etree.tostring(svg_root)).render(painter,box)
             svg_root=None
     try:
-        painter.setClipRect(target,Qt.ClipOperation.IntersectClip)
+        if not getattr(c,'is_whiteboard',False):
+            painter.setClipRect(target,Qt.ClipOperation.IntersectClip)
         painter.translate(target.x(),target.y());painter.scale(target.width()/nw,target.height()/nh)
         for _,ident,kind,r in entries:
+            if kind=='board-svg':
+                _,_,bounds,tool=_whiteboard_svg_metadata(c,r)
+                if tool!='tape':
+                    svg_nodes.append(r)
+                    continue
+                flush_svg()
+                box=c.whiteboardVisibleRect()
+                if (bounds[2]<box.left() or bounds[0]>box.right()
+                        or bounds[3]<box.top() or bounds[1]>box.bottom()):continue
+                from rendering.ne_tape_patterns import svg_tape_strokes
+                strokes=svg_tape_strokes(r,0 if c.local_ink else source,c.note_height)
+                paint_strokes(painter,strokes,smooth=c.ink_smoothing,reveal_tape=reveal_tape)
+                continue
             if kind=='svg' and r.get('data-tool')=='tape':
                 flush_svg()
                 from rendering.ne_tape_patterns import svg_tape_strokes
@@ -227,6 +355,9 @@ def paint_native_scene(c,painter,page,target,include_ink=True,include_text=True,
                 painter.setRenderHint(painter.RenderHint.Antialiasing,True)
                 paint_strokes(painter,[r],smooth=c.ink_smoothing,reveal_tape=reveal_tape)
             else:
+                if getattr(c,'is_whiteboard',False):
+                    svg_nodes.append(etree.tostring(r))
+                    continue
                 if svg_root is None:
                     top=0 if c.local_ink else source*c.note_height
                     svg_root=etree.Element('svg',xmlns='http://www.w3.org/2000/svg',viewBox=f'0 {top} {nw} {nh}',width=str(nw),height=str(nh))

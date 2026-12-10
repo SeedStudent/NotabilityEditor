@@ -71,7 +71,7 @@ class ImageActions(QFrame):
         page=selection[0]
         dw,dh=c.draw_sizes[page];nw,nh=c.editPageSize(page)
         offset=c.mapTo(viewport,QPoint())
-        rect=QRectF(offset.x()+(c.width()-dw)/2+item['x']*dw/nw,
+        rect=QRectF(offset.x()+c.pageLeft(page)+item['x']*dw/nw,
                     offset.y()+c.pageTop(page)+item['y']*dh/nh,
                     item['width']*dw/nw,item['height']*dh/nh)
         bounds=viewport.rect().adjusted(6,6,-6,-6)

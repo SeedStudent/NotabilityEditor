@@ -9,7 +9,10 @@ from PyQt6.QtWidgets import (QFrame,QWidget,QHBoxLayout,QVBoxLayout,QToolButton,
 from ui.ne_style import style_menu
 from editing.ne_edits import COLORS,HIGHLIGHT_COLORS
 from ui.ne_colors import ColorPalette
-from ui.ne_tool_buttons import ToolbarButton,EditorToolRow
+from ui.ne_tool_buttons import ToolbarButton,EditorToolRow,ShortcutGuide
+from ui.ne_shortcut_data import TOOLBAR_SHORTCUT_ORDER,default_bindings
+
+DEFAULTS=default_bindings()
 
 ICONS={
  'arrow_up':'<path d="M12 21V3m-6 6 6-6 6 6"/>',
@@ -18,12 +21,37 @@ ICONS={
  'arrow_right':'<path d="M3 12h18m-6-6 6 6-6 6"/>',
  'sticky':'<path d="M4 3h16v12l-6 6H4V3Zm10 18v-6h6M8 8h8M8 12h5"/>',
  'shape':'<rect x="3" y="3" width="10" height="10" rx="1"/><circle cx="16" cy="16" r="6"/>',
- 'shape_line':'<path d="M4 20 20 4"/>',
- 'shape_arrow':'<path d="M4 20 20 4M10 4h10v10"/>',
- 'shape_rectangle':'<rect x="3" y="5" width="18" height="14"/>',
- 'shape_ellipse':'<ellipse cx="12" cy="12" rx="9" ry="7"/>',
- 'shape_triangle':'<path d="M12 3 22 21H2Z"/>',
- 'shape_diamond':'<path d="m12 2 10 10-10 10L2 12Z"/>',
+ 'shape_line':'<path d="m4 4 16 16"/>',
+ 'shape_dashed_line':'<path d="m4 4 16 16" stroke-dasharray=".01 3.2" stroke-linecap="round"/>',
+ 'shape_wavy_line':'<path d="M3.5 12c1.4-5.3 4.2-5.3 5.6 0s4.2 5.3 5.6 0 4.3-5.3 5.8 0"/>',
+ 'shape_arc':'<path d="M3.5 7.5a8.5 8.5 0 0 0 17 0"/>',
+ 'shape_arrow':'<path d="m4 4 16 16M13.5 20H20v-6.5"/>',
+ 'shape_double_arrow':'<path d="m4 4 16 16M4 10.5V4h6.5M13.5 20H20v-6.5"/>',
+ 'shape_curved_arrow':'<path d="M3.5 19v-3a9 9 0 0 1 9-9h8M16 3l4.5 4L16 11"/>',
+ 'shape_four_way_arrow':'<path d="M12 3.5v17M3.5 12h17M8.5 7 12 3.5 15.5 7M8.5 17l3.5 3.5 3.5-3.5M7 8.5 3.5 12 7 15.5M17 8.5l3.5 3.5-3.5 3.5"/>',
+ 'shape_rectangle':'<rect x="3" y="5.5" width="18" height="13"/>',
+ 'shape_rounded_rectangle':'<rect x="3" y="5.5" width="18" height="13" rx="3"/>',
+ 'shape_ellipse':'<ellipse cx="12" cy="12" rx="9" ry="6.5"/>',
+ 'shape_triangle':'<path d="m12 3.5 9 17H3Z"/>',
+ 'shape_right_triangle':'<path d="M4 20V4l16 16Z"/>',
+ 'shape_trapezoid':'<path d="M7.5 5h9l4.5 14H3Z"/>',
+ 'shape_parallelogram':'<path d="M7 5h14l-4 14H3Z"/>',
+ 'shape_diamond':'<path d="m12 3 9 9-9 9-9-9Z"/>',
+ 'shape_pentagon':'<path d="m12 3 9 6.5-3.5 11h-11L3 9.5Z"/>',
+ 'shape_hexagon':'<path d="M7.5 4h9l4.5 8-4.5 8h-9L3 12Z"/>',
+ 'shape_octagon':'<path d="M8.5 3.5h7l5 5v7l-5 5h-7l-5-5v-7Z"/>',
+ 'shape_star':'<path d="m12 3 2.7 5.7 6.3.9-4.6 4.5 1.1 6.4-5.5-3-5.5 3 1.1-6.4L3 9.6l6.3-.9Z"/>',
+ 'shape_axes':'<path d="M6.5 3.5v15h14M3.5 7l3-3.5 3 3.5M17 15.5l3.5 3-3.5 3M11 16v2.5M15.5 16v2.5M6.5 9h2.5M6.5 13.5h2.5"/>',
+ 'shape_axes_simple':'<path d="M6.5 3.5v15h14M3.5 7l3-3.5 3 3.5M17 15.5l3.5 3-3.5 3"/>',
+ 'shape_parabola':'<path d="M3.5 4Q12 37 20.5 4"/>',
+ 'shape_hyperbola':'<path d="M4 3.5Q15 12 4 20.5M20 3.5Q9 12 20 20.5"/>',
+ 'shape_cube':'<path d="M3.5 9h11v11.5h-11ZM3.5 9l6-5.5h11V15l-6 5.5M14.5 9l6-5.5"/><path d="M9.5 3.5V15h11M9.5 15l-6 5.5" stroke-width="1" stroke-dasharray=".01 2.5" stroke-linecap="round"/>',
+ 'shape_sphere':'<ellipse cx="12" cy="12" rx="8.5" ry="9"/><path d="M3.5 12c0-5 17-5 17 0" stroke-width="1" stroke-dasharray=".01 2.5" stroke-linecap="round"/>',
+ 'shape_cylinder':'<ellipse cx="12" cy="6.5" rx="8" ry="3"/><path d="M4 6.5v11M20 6.5v11M4 17.5c0 4 16 4 16 0"/><path d="M4 17.5c0-4 16-4 16 0" stroke-width="1" stroke-dasharray=".01 2.5" stroke-linecap="round"/>',
+ 'shape_cone':'<path d="m12 3.5-8 14c0 4 16 4 16 0l-8-14Z"/><path d="M4 17.5c0-4 16-4 16 0" stroke-width="1" stroke-dasharray=".01 2.5" stroke-linecap="round"/>',
+ 'shape_pyramid':'<path d="M12 3 3.5 16 9 21l11.5-5ZM12 3 9 21"/><path d="M3.5 16 15 11l5.5 5M12 3l3 8" stroke-width="1" stroke-dasharray=".01 2.5" stroke-linecap="round"/>',
+ 'shape_triangular_prism':'<path d="m3.5 20 6-11 6 11ZM9.5 9l5-5 6 11-5 5"/><path d="m3.5 20 5-5 6-11M8.5 15h12" stroke-width="1" stroke-dasharray=".01 2.5" stroke-linecap="round"/>',
+ 'shape_edit':'<path d="M3 6h18M3 12h18M3 18h18"/><circle cx="8" cy="6" r="2"/><circle cx="16" cy="12" r="2"/><circle cx="10" cy="18" r="2"/>',
  'draw':'<path d="m5 19 1-5L17 3l4 4-11 11-5 1Zm2-6 4 4M15 5l4 4M4 22h13"/>',
  'tape':'<path d="M3 6h18v12H3zM6 6l2 3-2 3 2 3-2 3M16 6l2 3-2 3 2 3-2 3"/>',
  'highlight':'<path d="m4 18 9-14 7 5-9 13H4v-4Zm3-2 7 5M12 7l7 5M3 23h18"/>',
@@ -85,9 +113,27 @@ ICONS={
 }
 
 def tool_icon(name,color='#475569'):
-    pixmap=QPixmap(64,64);pixmap.fill(Qt.GlobalColor.transparent)
-    svg=QSvgRenderer(QByteArray(('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g fill="none" stroke="'+color+'" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">'+ICONS[name]+'</g></svg>').encode()))
-    painter=QPainter(pixmap);svg.render(painter);painter.end();return QIcon(pixmap)
+    is_shape = name.startswith('shape_') and name != 'shape_edit'
+    stroke_width = '1.3' if is_shape else '1.7'
+    line_join = 'miter' if is_shape else 'round'
+    if is_shape and color == '#475569':
+        color = '#414141'
+    svg = QSvgRenderer(QByteArray((
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
+        '<g fill="none" stroke="'+color+'" stroke-width="'+stroke_width+'" '
+        'stroke-linecap="round" stroke-linejoin="'+line_join+'" '
+        'stroke-miterlimit="2">'+ICONS[name]+'</g></svg>'
+    ).encode()))
+    icon = QIcon()
+    # Render shape icons at their display sizes, including common DPI multiples.
+    for size in ((16, 20, 21, 24, 32, 40, 42, 48, 63, 64, 96) if is_shape else (64,)):
+        pixmap = QPixmap(size, size)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pixmap)
+        svg.render(painter)
+        painter.end()
+        icon.addPixmap(pixmap)
+    return icon
 
 def icon_label(name,text):
     """Compact row caption: outlined icon first, then the option name."""
@@ -283,7 +329,7 @@ class ReadingPanel(QFrame):
         self.new_note_button.setFixedSize(102,38)
         self.new_note_button.setAccessibleName('新建笔记')
         row.addWidget(self.new_note_button)
-        owner.open_action=action('打开文件',owner.choose_file,'Ctrl+O','open')
+        owner.open_action=action('打开文件',owner.choose_file,DEFAULTS['open'],'open')
         open_button=button(row,owner.open_action);open_button.setObjectName('openFile');open_button.setFixedHeight(38)
         # Bind the PDF-to-NTB QAction after build_menus(), exactly like Export.
         self.pdf_note_button=QToolButton(self)
@@ -309,23 +355,25 @@ class ReadingPanel(QFrame):
         row.addWidget(self.export_button)
         row.addStretch()
         pager=group()
-        owner.previous_action=action('上一页',lambda:owner.go_page(owner.page.value()-1),'Alt+Left','previous');button(pager,owner.previous_action,True)
+        owner.previous_action=action('上一页',lambda:owner.go_page(owner.page.value()-1),DEFAULTS['previous'],'previous');button(pager,owner.previous_action,True)
         owner.page=QSpinBox();owner.page.setRange(1,1);owner.page.setFixedSize(48,28);owner.page.setKeyboardTracking(False)
         owner.page.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons);owner.page.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        owner.page.setAccessibleName('当前页码');owner.page.setToolTip('输入页码后按 Enter 跳转（Ctrl+L）');owner.page.setEnabled(False);pager.addWidget(owner.page)
+        owner.page.setAccessibleName('当前页码');owner.page.setToolTip('输入页码后按 Enter 跳转（'+DEFAULTS['goto']+'）');owner.page.setEnabled(False);pager.addWidget(owner.page)
         owner.count_label=QLabel(' / 0  ');owner.count_label.setMinimumWidth(42);pager.addWidget(owner.count_label)
         owner.page.lineEdit().returnPressed.connect(lambda:owner.go_page(owner.page.value()))
         jump=owner.action(self,'跳转',lambda:owner.go_page(owner.page.value()));jump.setIcon(tool_icon('jump'));jump.setToolTip('跳转到输入的页码')
         button(pager,jump,True)
-        owner.next_action=action('下一页',lambda:owner.go_page(owner.page.value()+1),'Alt+Right','next');button(pager,owner.next_action,True)
+        owner.next_action=action('下一页',lambda:owner.go_page(owner.page.value()+1),DEFAULTS['next'],'next');button(pager,owner.next_action,True)
         row.addStretch()
         zoom=group()
-        owner.zoom_out_action=action('缩小',lambda:owner.change_zoom(1/1.2),'Ctrl+-','minus');button(zoom,owner.zoom_out_action,True)
+        owner.zoom_out_action=action('缩小',lambda:owner.change_zoom(1/1.2),DEFAULTS['zoom_out'],'minus');button(zoom,owner.zoom_out_action,True)
         owner.zoom_label=QLabel('100%');owner.zoom_label.setObjectName('zoomValue');owner.zoom_label.setFixedWidth(48)
-        owner.zoom_label.setAlignment(Qt.AlignmentFlag.AlignCenter);zoom.addWidget(owner.zoom_label)
-        owner.zoom_in_action=action('放大',lambda:owner.change_zoom(1.2),'Ctrl+=','plus');button(zoom,owner.zoom_in_action,True)
+        owner.zoom_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        owner.zoom_label.setToolTip('按住 Ctrl 滚动鼠标滚轮缩放：向上放大，向下缩小')
+        zoom.addWidget(owner.zoom_label)
+        owner.zoom_in_action=action('放大',lambda:owner.change_zoom(1.2),DEFAULTS['zoom_in'],'plus');button(zoom,owner.zoom_in_action,True)
         line=QFrame();line.setFixedSize(1,16);line.setStyleSheet('background:#dce3ed;border:0;');zoom.addWidget(line)
-        owner.fit_action=action('适应宽度',owner.fit,'Ctrl+0','fit');button(zoom,owner.fit_action)
+        owner.fit_action=action('适应宽度',owner.fit,DEFAULTS['fit'],'fit');button(zoom,owner.fit_action)
 
     def bind_export_actions(self,owner):
         """Share the file menu's actual export actions; do not create duplicate callbacks."""
@@ -371,19 +419,20 @@ class EditorPanel(QFrame):
         top=self.tool_row.tools_layout
         self.tool_buttons={}
         group=QActionGroup(self);group.setExclusive(True);owner.tools={}
-        for tool,label,key in [('draw','画笔','B'),('highlight','荧光笔','H'),('tape','遮字胶带','T'),('shape','图形','G'),('erase','橡皮擦','E'),('select','选择','S'),('image','图片','I'),('sticky','便签',''),('read','阅读','V')]:
+        labels={'draw':'画笔','highlight':'荧光笔','tape':'遮字胶带','shape':'图形','erase':'橡皮擦','select':'选择','image':'图片','sticky':'便签','read':'阅读'}
+        for tool in TOOLBAR_SHORTCUT_ORDER:
+            label=labels[tool];key=DEFAULTS[tool]
             action=owner.action(self,label,lambda checked=False,t=tool:owner.select_tool(t),key)
             action.setCheckable(True);action.setToolTip(f'{label}（{key}）');action.setIcon(tool_icon(tool));group.addAction(action);owner.tools[tool]=action
             self.tool_buttons[tool]=self.tool_button(top,action)
         owner.tools['read'].setChecked(True)
         top=self.tool_row.commands_layout
         owner.undo_action=owner.action(self,'撤销',lambda:owner.canvas.undoEdit() if hasattr(owner.canvas,'undoEdit') else None,'Ctrl+Z')
-        owner.redo_action=owner.action(self,'回退',lambda:owner.canvas.redoEdit() if hasattr(owner.canvas,'redoEdit') else None,'Ctrl+Y')
-        owner.redo_action.setShortcuts(['Ctrl+Y','Ctrl+Shift+Z'])
-        owner.save_action=owner.action(self,'保存',lambda:owner.save_ntb(),'Ctrl+S')
-        owner.save_action.setToolTip('保存到当前文件（Ctrl+S）')
-        owner.save_as_action=owner.action(self,'另存为',lambda:owner.save_ntb(save_as=True),'Ctrl+Shift+S')
-        owner.save_as_action.setToolTip('选择新文件名保存（Ctrl+Shift+S）')
+        owner.redo_action=owner.action(self,'回退',lambda:owner.canvas.redoEdit() if hasattr(owner.canvas,'redoEdit') else None,DEFAULTS['redo'])
+        owner.save_action=owner.action(self,'保存',lambda:owner.save_ntb(),DEFAULTS['save'])
+        owner.save_action.setToolTip('保存到当前文件（'+DEFAULTS['save']+'）')
+        owner.save_as_action=owner.action(self,'另存为',lambda:owner.save_ntb(save_as=True),DEFAULTS['save_as'])
+        owner.save_as_action.setToolTip('选择新文件名保存（'+DEFAULTS['save_as']+'）')
         for action,name in [(owner.undo_action,'undo'),(owner.redo_action,'redo'),(owner.save_action,'save'),(owner.save_as_action,'save_as')]:
             if name=='save':
                 self.separator(top)
@@ -398,6 +447,7 @@ class EditorPanel(QFrame):
         self.tool_row.sync_layout()
         owner.undo_action.setEnabled(False);owner.redo_action.setEnabled(False)
         self.settings=QStackedWidget();self.settings.setFixedHeight(46);layout.addWidget(self.settings)
+        self.shortcut_guide=ShortcutGuide(self);layout.addWidget(self.shortcut_guide)
         self.pages={}
         for tool in ('draw','highlight','tape','shape','erase','select','image','sticky','read'):
             page=QWidget();page.setObjectName('toolSettings');row=QHBoxLayout(page);row.setContentsMargins(12,5,12,5);row.setSpacing(8)
@@ -497,6 +547,12 @@ class EditorPanel(QFrame):
         self.scale_action.setToolTip('按输入百分比等比例缩放选中笔迹；100% 保持原大小')
         self.scale_action.setIcon(tool_icon('scale'))
         button=QToolButton();button.setDefaultAction(self.scale_action);button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon);button.setIconSize(QSize(18,18));row.addWidget(button)
+        self.copy_ink_action=owner.action(self,'复制笔迹',lambda:owner.canvas.copySelectedInk() if hasattr(owner.canvas,'copySelectedInk') else None)
+        self.paste_ink_action=owner.action(self,'粘贴笔迹',lambda:owner.canvas.pasteSelectedInk() if hasattr(owner.canvas,'pasteSelectedInk') else None)
+        self.copy_ink_action.setToolTip('复制选中笔迹；快捷键可在设置中自定义（编辑区作用域）')
+        self.paste_ink_action.setToolTip('粘贴本笔记内复制的笔迹；整组可撤销，图片和便签请使用各自工具')
+        for action in (self.copy_ink_action,self.paste_ink_action):
+            button=QToolButton();button.setDefaultAction(action);row.addWidget(button)
         self.delete_action=owner.action(self,'删除',lambda:owner.canvas.deleteSelection() if hasattr(owner.canvas,'deleteSelection') else None)
         self.delete_action.setIcon(tool_icon('delete'));self.delete_action.setToolTip('删除选中笔迹（Delete）')
         button=QToolButton();button.setDefaultAction(self.delete_action);button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon);button.setIconSize(QSize(20,20));button.setMinimumWidth(max(76,button.sizeHint().width()));row.addWidget(button)
@@ -510,15 +566,23 @@ class EditorPanel(QFrame):
         from ui.ne_sticky_controls import StickyControls
         self.sticky_controls=StickyControls(owner,self.pages['sticky'][1])
         row=self.pages['read'][1];row.addWidget(icon_label('read_mode','阅读模式'));row.addStretch()
-        self.read_shortcut_hint=QLabel();row.addWidget(self.read_shortcut_hint)
+        self.read_shortcut_hint=QLabel('工具快捷键总览固定显示在下方')
+        row.addWidget(self.read_shortcut_hint)
         self._shortcut_hint_signature=None
-        for action in (*owner.tools.values(),owner.undo_action):
+        for action in (*owner.tools.values(),owner.undo_action,owner.redo_action,
+                       owner.previous_action,owner.next_action):
             action.changed.connect(self.refresh_shortcut_hints)
         self.refresh_shortcut_hints()
         self.selection_changed(0);self.set_tool('read')
 
     def refresh_shortcut_hints(self):
-        actions={**self.owner.tools,'undo':self.owner.undo_action}
+        actions={
+            **self.owner.tools,
+            'undo':self.owner.undo_action,
+            'redo':self.owner.redo_action,
+            'previous':self.owner.previous_action,
+            'next':self.owner.next_action,
+        }
         bindings={key:' / '.join(sequence.toString(QKeySequence.SequenceFormat.NativeText)
                     for sequence in action.shortcuts() if not sequence.isEmpty())
                   for key,action in actions.items()}
@@ -526,12 +590,16 @@ class EditorPanel(QFrame):
         if signature==self._shortcut_hint_signature:return
         self._shortcut_hint_signature=signature
         labels=(('draw','画笔'),('highlight','荧光笔'),('tape','胶带'),('shape','图形'),
-                ('erase','橡皮擦'),('select','选择'),('image','图片'),('undo','撤销'))
+                ('erase','橡皮擦'),('select','选择'),('image','图片'),('sticky','便签'),
+                ('read','阅读'),('undo','撤销'),('redo','回退'),('previous','上一页'),
+                ('next','下一页'))
         def hint(key,label):return f'{bindings[key]} {label}' if bindings[key] else f'{label}（未设置）'
-        text='    '.join(hint(key,label) for key,label in labels)
-        self.read_shortcut_hint.setText(text);self.read_shortcut_hint.setToolTip(text)
+        self.shortcut_guide.set_items([(bindings[key],label) for key,label in labels])
         self.erase_shortcut_hint.setText('仅擦除笔迹 · '+hint('undo','撤销')+' · Esc 取消')
         for key,action in self.owner.tools.items():
+            action.setToolTip(action.text()+'（'+(bindings[key] or '未设置')+'）')
+        for key in ('undo','redo','previous','next'):
+            action=actions[key]
             action.setToolTip(action.text()+'（'+(bindings[key] or '未设置')+'）')
 
     def tool_button(self,row,action,*,icon_only=False):
@@ -542,12 +610,12 @@ class EditorPanel(QFrame):
         line=QFrame();line.setFixedSize(1,22);line.setStyleSheet('background:#e2e8f0;border:0;');row.addWidget(line)
 
     def bind_selection_actions(self,owner):
-        """Share the shape actions with Tools > Selection, as a two-button strip."""
+        """Share all shape actions with Tools > Selection as a three-button strip."""
         row=self.pages['select'][1];self.selection_shape_buttons={}
-        for position,key in enumerate(('lasso','rectangle')):
+        for position,key in enumerate(('lasso','rectangle','freehand')):
             button=QToolButton(self);button.setDefaultAction(owner.selection_shape_actions[key])
             button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
-            button.setFixedSize(108,34)
+            button.setFixedSize(96,34)
             button.setStyleSheet('QToolButton {border:1px solid transparent;border-radius:17px;background:#f0f2f5;color:#475569;}'
                 'QToolButton:checked {border:1px solid #5486db;background:#edf3ff;color:#1d4ed8;}'
                 'QToolButton:hover {background:#e4ecfa;}')
@@ -583,6 +651,8 @@ class EditorPanel(QFrame):
     def selection_changed(self,count):
         self.selection_label.setText(f'已选 {count} 段笔迹' if count else '圈选笔迹')
         self.delete_action.setEnabled(count>0);self.clear_action.setEnabled(count>0)
+        self.copy_ink_action.setEnabled(count>0)
+        self.paste_ink_action.setEnabled(bool(getattr(self.owner.canvas,'_ink_clipboard',())))
         self.scale_action.setEnabled(count>0);self.selection_scale.setEnabled(count>0)
 
     def apply_selection_scale(self,owner):

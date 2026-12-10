@@ -7,13 +7,14 @@ page. This narrow adapter normalizes that family to the existing per-page writer
 import struct
 import formats.ne_ntb as n
 from core.ne_save_work import checked_once
+from formats.ne_schema_version import MODERN_PAGE_VERSIONS
 
 
 def range_page_info(data, *, structure=None):
     b,root,events=structure if structure is not None else (n.Buffer(data),None,None)
     if structure is None:root=n.table_at(b,b.u32(0)) if b.valid(0,4) else None
     if (not root or root.slots!=8 or root.field(2) or not root.field(7)
-            or b.u16(root.field(7))!=20):return None
+            or b.u16(root.field(7)) not in MODERN_PAGE_VERSIONS):return None
     if events is None:events=n.table_vector(b,root,6)
     kinds=[]; ids=[]; creators=[]
     for _,e in events:

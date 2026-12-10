@@ -191,6 +191,11 @@ PAYLOADS[20]='CreateGroup'
 SCHEMA['ClearStyle']=(('scalar',16),('scalar',16),('scalar',1),('scalar',8))
 PAYLOADS[14]='ClearStyle'
 
+# Official Desktop 26.49.2 UpdateCheckbox: entity, character anchor, bool.
+# Page copies must preserve both checkbox history and its rebased text owner.
+SCHEMA['UpdateCheckbox']=(('scalar',8),('scalar',12),('scalar',1))
+PAYLOADS[28]='UpdateCheckbox'
+
 # Official Desktop CreateConnector (event 32). Slots 1 and 3 point at inline
 # 2I2f entity refs; a free finish uses 3I2f (20 bytes). Slot 5 is a vector of
 # 8-byte (pin:int8, offset:float32) bends. Our connector writer builds exactly

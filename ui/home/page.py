@@ -8,6 +8,7 @@ from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
     QInputDialog, QMessageBox, QMenu, QAbstractItemView, QListView, QToolButton, QSizePolicy, QCheckBox, QStyledItemDelegate)
 
 from settings.ne_recent_files import read_recent_files
+from formats.ne_note_kind import note_kind_label, read_note_kind
 from .library import identity
 from .cards import NotebookCard
 from .dragdrop import CategoryList, DraggableNotebookList
@@ -20,7 +21,8 @@ from platform_integration.ne_windows import icon_path
 class HomePage(QWidget):
     changed = pyqtSignal()
 
-    def __init__(self, library, *, new_note, open_note, import_note, import_pdf, open_path, import_folder=None):
+    def __init__(self, library, *, new_note, open_note, import_note, import_pdf, open_path, import_folder=None,
+                 new_whiteboard=None):
         super().__init__()
         self.library, self.open_path = library, open_path
         self.filter = '@home'
@@ -98,17 +100,22 @@ class HomePage(QWidget):
         top.insertWidget(1, self.date)
         actions = QGridLayout()
         actions.setSpacing(14)
-        for index, (key, text, icon, callback, tip) in enumerate((
+        primary_actions = [
             ('open', '打开笔记', 'open', open_note, '直接打开 NTB / NOTE 原文件，仅记录使用历史'),
             ('pdf', '导入 PDF', 'import', import_pdf, '将 PDF 转为可编辑的 NTB 笔记，保留原 PDF'),
             ('new', '新建笔记', 'new_note', new_note, '选择纸张和底页，新建 NTB 笔记'),
-        )):
+        ]
+        if new_whiteboard is not None:
+            primary_actions.append(('whiteboard', '创建白板', 'shape', new_whiteboard,
+                                    '创建可向四周平移的白板，保存为官方原生 NTB'))
+        for index, (key, text, icon, callback, tip) in enumerate(primary_actions):
             button = QToolButton()
             button.setText(text)
-            button.setIcon(tool_icon(icon, '#ffffff' if key == 'new' else '#2860d9'))
+            button.setIcon(tool_icon(icon, '#ffffff' if key in ('new','whiteboard') else '#2860d9'))
             button.setIconSize(QSize(20, 20))
             button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-            button.setObjectName('homePrimary' if key == 'new' else 'homeAction')
+            button.setObjectName('homePrimary' if key == 'new' else
+                                 'homeWhiteboard' if key == 'whiteboard' else 'homeAction')
             button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             button.setMinimumHeight(40)
             button.setToolTip(tip)
@@ -339,9 +346,15 @@ class HomePage(QWidget):
                 continue
             if not self.filter.startswith('@') and category not in category_scope:
                 continue
-            if search and search not in (path + ' ' + category_name).casefold():
+            note_kind = read_note_kind(path)
+            kind_label = note_kind_label(note_kind)
+            if search and search not in (path + ' ' + category_name + ' ' + kind_label).casefold():
                 continue
-            visible_entries.append(entry)
+            visible_entries.append({
+                **entry,
+                'note_kind': note_kind,
+                'type_label': kind_label,
+            })
         rows = visible_entries
         if self.filter == '@all':
             rows = []
@@ -370,11 +383,21 @@ class HomePage(QWidget):
             value = Path(path)
             stamp = entry.get('opened', 0)
             when = datetime.fromtimestamp(stamp).strftime('%Y-%m-%d') if stamp else '历史记录'
+            note_kind = entry.get('note_kind', 'unknown')
+            kind_label = note_kind_label(note_kind)
             item = QListWidgetItem(value.stem)
             item.setData(Qt.ItemDataRole.UserRole, path)
-            item.setData(int(Qt.ItemDataRole.UserRole) + 1, {**entry, 'detail': when + ' · ' + category_name,
-                'when': when, 'category_name': category_name, 'managed': is_managed(path)})
-            item.setToolTip(path + '\n' + category_name)
+            item.setData(int(Qt.ItemDataRole.UserRole) + 1, {
+                **entry,
+                'detail': when + ' · ' + kind_label + ' · ' + category_name,
+                'when': when,
+                'type_label': kind_label,
+                'note_kind': note_kind,
+                'category_name': category_name,
+                'managed': is_managed(path),
+            })
+            item.setToolTip(path + '\n' + kind_label + '\n' + category_name)
+            item.setData(Qt.ItemDataRole.AccessibleTextRole, value.stem + ' · ' + kind_label)
             self.notes.addItem(item)
             if identity(path) in selected:
                 item.setSelected(True)
@@ -593,11 +616,15 @@ QPushButton#homeDelete { color:#bf5661; background:#fff8f8; border-color:#f0d8dc
 QPushButton#homeDelete:hover { background:#ffeff1; border-color:#dfa5ae; }
 QPushButton#homeDelete:focus { border-color:#cc7684; }
 QPushButton#homeDelete:disabled { color:#c9abb0; background:#fcf8f9; border-color:#f0e5e7; }
-QToolButton#homeAction, QToolButton#homePrimary { background:#ffffff; color:#2458aa; border:1px solid #cddcf4;
+QToolButton#homeAction, QToolButton#homePrimary, QToolButton#homeWhiteboard { background:#ffffff; color:#2458aa; border:1px solid #cddcf4;
  border-radius:8px; padding:8px; font-size:13px; font-weight:600; }
 QToolButton#homePrimary { background:#2563eb; border-color:#2563eb; color:#ffffff; }
 QToolButton#homeAction:hover { background:#eaf2ff; border-color:#8eb2f5; }
 QToolButton#homePrimary:hover { background:#1d53cd; border-color:#1d53cd; }
+QToolButton#homeWhiteboard { background:#0e7490; border-color:#0e7490; color:#ffffff; }
+QToolButton#homeWhiteboard:hover { background:#155e75; border-color:#155e75; }
+QToolButton#homeWhiteboard:pressed { background:#164e63; border-color:#164e63; }
+QToolButton#homeWhiteboard:disabled { background:#dce5ea; border-color:#dce5ea; color:#647a86; }
 QToolButton:disabled { color:#94a3b8; background:#eef3fa; border-color:#dee7f4; }
 QToolButton#homeBatchAction { background:#e8f0ff; color:#2458aa; border:1px solid #d7e4fa;
  border-radius:8px; padding:8px 30px 8px 12px; font-size:13px; }

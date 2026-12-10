@@ -12,7 +12,8 @@ def ink_snapshot_digest(strokes):
                       getattr(stroke,'opacity',None),getattr(stroke,'tool',None),
                       getattr(stroke,'geometry_is_smoothed',None),
                       getattr(stroke,'geometry_is_linear',None),getattr(stroke,'outline',None),
-                      getattr(stroke,'tape_pattern',3),getattr(stroke,'smart_interpolation',False)):
+                      getattr(stroke,'tape_pattern',3),getattr(stroke,'smart_interpolation',False),
+                      getattr(stroke,'shape_group',None)):
             digest.update(repr(field).encode('utf-8'))
             digest.update(b'\0')
     return digest.hexdigest()
@@ -38,6 +39,10 @@ class PageEdits:
         self.canvas=canvas;self.core=canvas.edits;self.initial=tuple(range(canvas.page_count));self.order=self.initial
         self.specs={i:dict(key=i,source=i,background_source=i,pdf=canvas.pdf_pages[i],width=w,height=h,images=canvas.images.get(i,[]),strokes=())
                     for i,(w,h) in enumerate(canvas.sizes)}
+        if getattr(canvas,'template_pdf',None):
+            for i,record in enumerate(canvas.page_layout):
+                if record.get('asset')==canvas.template_pdf['asset']:
+                    self.specs[i]['pdf_rotation']=record.get('pdf_rotation',0)
         self.next_key=canvas.page_count
         # The loader grants structural-write capability only AFTER validation.
         # Unsaved/in-memory documents have no opaque external NTB events;
@@ -141,6 +146,11 @@ class PageEdits:
             width,height=self.canvas.sizes[max(0,index-1)]
             spec=dict(width=width,height=height,background_source=None,pdf=None,
                       images=[],strokes=(),known_page=True,background_kind=background)
+            template_pdf=getattr(self.canvas,'template_pdf',None)
+            if template_pdf is not None:
+                spec['pdf']=template_pdf['pdf']
+                previous=self.specs[self.page_key(max(0,index-1))]
+                spec['pdf_rotation']=previous.get('pdf_rotation',0)
         else:
             spec=copy.deepcopy(snapshot)
             # A copied opaque source does not become validated merely because
@@ -204,6 +214,43 @@ class PageEdits:
         if page==destination:return False
         order=list(self.order);key=order.pop(page);order.insert(destination,key)
         return self._commit(order,destination)
+    def set_orientation(self,page,landscape):
+        if getattr(self.canvas,'read_only',False):
+            raise ValueError('当前笔记只读')
+        if not getattr(self.canvas,'orientation_editable',False):
+            raise ValueError('当前页面结构尚未适配方向修改')
+        key=self.page_key(page)
+        prepared=getattr(self.canvas,'_page_access_prepared',None)
+        if prepared is not None:
+            from formats.ne_page_orientation import orientation_page_supported
+            if not orientation_page_supported(self.canvas,prepared,page):
+                raise ValueError('含 PDF 批注、链接或表单的底页暂不支持改变方向')
+        before=copy.deepcopy(self.specs[key])
+        width,height=sorted((before['width'],before['height']))
+        if landscape:width,height=height,width
+        if before.get('pdf') is not None:
+            # PDF-backed notes use a shared native coordinate width. Change
+            # this sheet's aspect ratio without rescaling its ink coordinates.
+            coordinate_width=self.canvas.note_width
+            width,height=coordinate_width,coordinate_width*height/width
+        if (width,height)==(before['width'],before['height']):return False
+        after=copy.deepcopy(before)
+        after.update(width=width,height=height,page_size_changed=True)
+        if getattr(self.canvas,'template_pdf',None) and 'pdf_rotation' in before:
+            # Keep the shared PDF unchanged; only this sheet's background turns.
+            delta=90 if landscape else -90
+            after['pdf_rotation']=(before['pdf_rotation']+delta)%360
+        def restore(spec):
+            self.specs[key]=copy.deepcopy(spec)
+            self.canvas.applyPageSpecs([self.specs[k] for k in self.order],
+                                       self.order.index(key) if key in self.order else 0)
+        self.core.finish()
+        op=dict(kind='images',page=key,before=before,after=after,restore=restore)
+        del self.core.history[self.core.cursor:]
+        self.core.next_token+=1
+        self.core.history.append((self.core.next_token,op));self.core.cursor+=1
+        restore(after)
+        return True
     def _sync(self,focus):
         order=self.initial
         for _,op in self.core.history[:self.core.cursor]:
@@ -237,7 +284,7 @@ class PageEdits:
                 if key>=len(self.initial) or stroke.source_id is None or stroke.source_id in changed:added.append((page,stroke))
         return hidden,added
     def page_plan(self):
-        if self.order==self.initial:return None
+        if self.order==self.initial and not any(self.specs[key].get('page_size_changed') for key in self.order):return None
         plan=[]
         for key in self.order:
             spec=copy.deepcopy(self.specs[key])
@@ -247,8 +294,17 @@ class PageEdits:
             # and applies edited strokes separately. Flattening every retained
             # page here blocks the GUI and copies ink that will never be used.
             retained_native=(getattr(self.canvas,'page_edit_kind',None)=='native_per_page'
-                             and spec.get('source') is not None)
+                             and spec.get('source') is not None
+                             and getattr(self.canvas,'document',None) is None)
             spec['strokes']=() if retained_native else tuple(copy.deepcopy(self.core.state(key)[0]))
             spec['native_copy_ids']=native_copy_ids(spec,spec['strokes']) if spec.get('source') is None else set()
             plan.append(spec)
         return plan
+    def page_structure_changed(self):
+        """Return whether page identities or their visible order changed.
+
+        Orientation-only edits still need a page-plan rewrite, but they do not
+        justify the destructive grouped-page confirmation. Insert, delete,
+        duplicate, replace and reorder operations change this sequence.
+        """
+        return self.order != self.initial

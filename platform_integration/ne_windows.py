@@ -33,6 +33,39 @@ def set_app_identity():
         except OSError:pass
 
 
+def center_visible_window(window):
+    """Refine Qt centering using physical, visible Windows frame bounds."""
+    if sys.platform!='win32':
+        return
+    from ctypes import wintypes as w
+    class MonitorInfo(ctypes.Structure):
+        _fields_=[('size',w.DWORD),('monitor',w.RECT),('work',w.RECT),('flags',w.DWORD)]
+    user=ctypes.WinDLL('user32',use_last_error=True)
+    dwm=ctypes.WinDLL('dwmapi')
+    user.MonitorFromWindow.argtypes=[w.HWND,w.DWORD]
+    user.MonitorFromWindow.restype=w.HANDLE
+    user.GetMonitorInfoW.argtypes=[w.HANDLE,ctypes.POINTER(MonitorInfo)]
+    user.GetWindowRect.argtypes=[w.HWND,ctypes.POINTER(w.RECT)]
+    user.SetWindowPos.argtypes=[w.HWND,w.HWND,ctypes.c_int,ctypes.c_int,
+                               ctypes.c_int,ctypes.c_int,w.UINT]
+    dwm.DwmGetWindowAttribute.argtypes=[w.HWND,w.DWORD,ctypes.c_void_p,w.DWORD]
+    hwnd=int(window.winId())
+    visible=w.RECT();outer=w.RECT();monitor=MonitorInfo()
+    monitor.size=ctypes.sizeof(monitor)
+    if not user.GetMonitorInfoW(user.MonitorFromWindow(hwnd,2),ctypes.byref(monitor)):
+        return
+    if not user.GetWindowRect(hwnd,ctypes.byref(outer)):
+        return
+    # Extended bounds omit the invisible resize border; monitor work excludes the taskbar.
+    if dwm.DwmGetWindowAttribute(hwnd,9,ctypes.byref(visible),ctypes.sizeof(visible))!=0:
+        return
+    area=monitor.work
+    dx=(area.left+area.right-visible.left-visible.right)//2
+    dy=(area.top+area.bottom-visible.top-visible.bottom)//2
+    if not user.SetWindowPos(hwnd,None,outer.left+dx,outer.top+dy,0,0,0x15):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
 def _query_string(registry,key,name):
     try:
         with registry.OpenKey(registry.HKEY_CURRENT_USER,key,0,

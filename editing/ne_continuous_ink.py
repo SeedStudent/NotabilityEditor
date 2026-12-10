@@ -62,7 +62,7 @@ class ContinuousInkMixin:
             first-=1
         intervals=[];damage=QRectF()
         for page in range(first,last+1):
-            width,height=self.draw_sizes[page];left=(self.width()-width)/2;top=self.pageTop(page)
+            width,height=self.draw_sizes[page];left=self.pageLeft(page);top=self.pageTop(page)
             interval=segment_interval(start,end,left,top,width,height)
             if interval is not None:intervals.append((*interval,page,left,top,width,height))
         current=self.edits.pending
@@ -101,7 +101,7 @@ class ContinuousInkMixin:
         last=self.pageAt(max(start.y(),end.y())+radius)
         for page in range(first,last+1):
             dw,dh=self.draw_sizes[page];nw,nh=self.editPageSize(page)
-            left=(self.width()-dw)/2;top=self.pageTop(page)
+            left=self.pageLeft(page);top=self.pageTop(page)
             rx,ry=self.eraser_width*dw/nw/2,self.eraser_width*dh/nh/2
             if segment_interval(start,end,left-rx,top-ry,dw+2*rx,dh+2*ry) is None:continue
             # Keep the centre outside a neighbouring paper: clamping it would

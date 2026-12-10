@@ -1,6 +1,6 @@
 {
-  "version": "0.8.0-Beta",
-  "base_version": "0.8.0",
+  "version": "0.8.1-Beta",
+  "base_version": "0.8.1",
   "stage": "Beta",
   "channel": "relese",
   "internal_iteration": null,
@@ -19,10 +19,23 @@
       "0.7.10-Beta-v9",
       "0.7.10-Beta (relese)",
       "0.8.0-Beta-v19",
-      "0.8.0-Beta (relese)"
+      "0.8.0-Beta (relese)",
+      "0.8.1-Beta-v1",
+      "0.8.1-Beta-v2",
+      "0.8.1-Beta-v3",
+      "0.8.1-Beta-v4",
+      "0.8.1-Beta-v5",
+      "0.8.1-Beta-v6",
+      "0.8.1-Beta-v7",
+      "0.8.1-Beta-v8",
+      "0.8.1-Beta-v9",
+      "0.8.1-Beta-v10",
+      "0.8.1-Beta-v11",
+      "0.8.1-Beta (relese)",
+      "0.8.2-Beta-v1"
     ]
   },
-  "description": "0.8.0 系列正式发布版，包含可编辑便签、Markdown 双模式富文本和独立页面层原生连接线",
+  "description": "基于 v11 的 relese 版本；继承白板、自定义模板、书写及图形更新。",
   "windows_registration_policy": "注册或安装前比较已安装和已注册版本；同基础版本 relese 高于所有内部 v数字，旧版本不能覆盖较新版本。",
   "product_name": "NotabilityEditor",
   "legacy_product_names": [
@@ -120,7 +133,7 @@
       2
     ],
     "paper_texture_preview": "旧式纹理使用底色近似；原始纸张设置在 NTB 中保留不变。",
-    "version_policy": "0.8.0-Beta 为 relese 正式发布版；基础版本优先，同基础版本 relese 高于任意内部版本，内部编号按整数比较。"
+    "version_policy": "0.8.1-Beta 为 relese 发布版本；基础版本优先，同基础版本 relese 高于任意内部版本，内部编号按整数比较。"
   },
   "seamless_pages": {
     "revision": "2026-10-29",
@@ -137,7 +150,7 @@
     ],
     "undo": "一次绘制或擦除的所有跨页改动可一次撤销或重做",
     "storage": "按原生页面边界拆分，保留接缝笔宽；关闭衔接后仍按页显示和保存",
-    "version_policy": "0.8.0-Beta 为 relese 正式发布版；基础版本优先，同基础版本 relese 高于任意内部版本，内部编号按整数比较。"
+    "version_policy": "0.8.1-Beta 为 relese 发布版本；基础版本优先，同基础版本 relese 高于任意内部版本，内部编号按整数比较。"
   },
   "smart_interpolation": {
     "revision": "2026-11-01",
@@ -242,7 +255,7 @@
     "save_snapshot": "immutable shared components; mutable writer input created on worker",
     "migration_scope": "document history and save values; existing Qt adapters retained"
   },
-  "release_date": null,
+  "release_date": "2026-12-11",
   "created_date": "2026-11-09",
   "provenance": {
     "source_version": "0.7.9-Beta-v4",
@@ -445,29 +458,67 @@
     "drag": "Drag note bodies to sidebar categories or group headers; checkbox drags retain rubber-band selection. Internal payload and source are verified.",
     "context_menu": "Right-click blank sidebar space to create a root category; right-click a root to select it and create a child."
   },
-  "based_on": "0.8.0-Beta-v2",
+  "based_on": "0.8.1-Beta-v11",
   "shape_tools": {
     "tools": [
       "line",
+      "dashed_line",
+      "wavy_line",
+      "arc",
       "arrow",
+      "double_arrow",
+      "curved_arrow",
+      "four_way_arrow",
       "rectangle",
+      "rounded_rectangle",
       "ellipse",
       "triangle",
-      "diamond"
+      "right_triangle",
+      "trapezoid",
+      "parallelogram",
+      "diamond",
+      "pentagon",
+      "hexagon",
+      "octagon",
+      "star",
+      "axes",
+      "axes_simple",
+      "cube",
+      "sphere",
+      "cylinder",
+      "cone",
+      "pyramid",
+      "triangular_prism"
     ],
     "shortcut": "G",
     "settings": [
       "shape/kind",
       "shape/color",
-      "shape/width"
+      "shape/width",
+      "shape/favorites",
+      "shape/recent",
+      "shape/secondary_bar"
     ],
-    "interaction": "拖动预览，释放完成；Shift 约束；Esc 取消",
-    "storage": "原生笔迹路径，与现有选择、擦除、撤销和保存链路共用"
+    "interaction": "拖动过程中实时预览全部路径，释放后一次提交；Shift 约束；Esc 取消。支持直线、虚线、波浪线、弧线、三种扩展箭头、基础与正多边形、五角星、带刻度与简洁两种坐标轴；长方体、圆柱、圆锥、四棱锥和三棱柱使用实线可见棱与分段虚线隐藏棱，球体使用正圆外轮廓与明暗弧。",
+    "storage": "一个数学图形可由多条分离原生笔迹组成，一次手势、一次撤销；与选择、擦除、保存和导出链路共用",
+    "categories": [
+      "数学图形",
+      "线条图形",
+      "箭头类图形",
+      "基础几何图形",
+      "立体图形"
+    ],
+    "secondary_bar": "二级栏只显示最多 7 个直显图形和一个带图标的编辑入口；常用图形优先，最近使用自动补满空余名额。编辑对话框按数学、线条、箭头、基础几何、立体图形分类选择 1～7 个常用图形并支持分类内排序。"
   },
   "editor_toolbar": {
     "button_sizing": "按文字宽度适配，统一左右留白与图标文字间距；选中加粗不移动相邻按钮",
     "layout": "绘制工具与快捷操作分组；窄窗口将操作组换至下一行",
     "fullscreen": "全屏按钮合并到快捷操作组，与菜单共用同一动作"
+  },
+  "fullscreen_drawing": {
+    "stability": "全屏布局恢复使用单次计时器；绘制、擦除、选区、图片、便签、阅读平移或导航手势进行中延后锚点恢复",
+    "whiteboard": "白板支持全屏，并以原生中心和缩放比例恢复视口",
+    "official_reference": "Notability desktop app-dist assets/App-fWGxbqjn.js、ProcessStroke.worker-s-si_EyA.js；静态分析显示 pointer 坐标转换、pointer capture、采样过滤、时间参数曲线和速度笔宽路径"
   },
   "selection_resize": {
     "interaction": "选框四角拖动或输入百分比等比例缩放；Esc 取消",
@@ -518,11 +569,28 @@
     "revision": "2026-11-09",
     "fix": "擦除中与静止画面使用一致的内容栅格尺寸和图像采样方式；手势中的可变内容不写入静态缓存。"
   },
+  "pdf_middle_page_annotation": {
+    "revision": "2026-12-08",
+    "fix": "Pinned visible PDF raster pages, admitted neighbour prefetch only within remaining cache capacity, and paused neighbour prefetch during active ink gestures so dense middle pages cannot be evicted or compete with writing.",
+    "official_alignment": {
+      "reference": "Notability desktop 26.49.3.4009755 shipped Electron bundles",
+      "observations": [
+        "Visible and nearby pages are mounted from a bounded render range.",
+        "PDF tasks are queued ahead of ink, text-block, shape and connector tasks.",
+        "At most one PDF task runs concurrently and superseded pending page requests are aborted.",
+        "Leaving the visible page range cancels rendering and destroys its page viewer.",
+        "Zoom rendering is debounced and uses settled power-of-two scale levels."
+      ]
+    },
+    "scope": "Screen PDF background cache only; source PDF, NTB data, ink geometry, save and export remain unchanged."
+  },
   "daily_update_notification": {
-    "revision": "2026-11-09",
+    "revision": "2026-12-01",
     "schedule": "按本机日期，每天首次完成启动提示后后台并行检查 GitHub 与 Gitee 一次。",
-    "notification": "两站采用同一版本比较规则，选择最高版本，同版本优先 Gitee；一站失败仍使用另一站结果，仅检测到更高版本时提醒。",
-    "download": "用户点击前往发布页后由浏览器下载，不自动下载安装。"
+    "notification": "自动推送使用独立发布说明窗口，支持稍后提醒、忽略当前版本和推送设置；手动检查更新保留原紧凑界面及 GitHub/Gitee 发布页选择。",
+    "download": "用户点击前往发布页后由浏览器下载，不自动下载安装。",
+    "settings_entry": "设置 → 更新与推送",
+    "release_notes": "GitHub/Gitee Release body；Atom 备用正文经标签白名单展示；不加载远程图片或本地资源。"
   },
   "fullscreen_image_actions": {
     "scope": "全屏模式的图片工具",
@@ -629,5 +697,21 @@
     "platform": "Windows x64",
     "editor": "Synchronized rendered editing and Markdown source; live Markdown shortcuts; paragraph and format menus",
     "persistence": "Native editable text plus validated Markdown layout metadata"
+  },
+  "whiteboard": {
+    "native_layout_mode": 2,
+    "native_schema": 24,
+    "creation": "主页 / 文件 → 创建白板",
+    "fullscreen": "白板支持全屏；退出全屏后按原生中心和缩放恢复视口",
+    "note_kind": "NTB 的 layoutMode=2 识别为白板，普通分页笔记识别为普通笔记；白板打开时强制使用 WhiteboardCanvas",
+    "test_owner": "0.8.1-Beta 继承 v11 未完成白板、性能、DPI、IME 和官方兼容测试；版本晋升不代表验收完成。",
+    "test_status_source": ".agents/V10_PDF_MIDDLE_PAGE_HANDOFF_20261208.md",
+    "zoom_range": [
+      0.1,
+      5
+    ],
+    "coordinate_limit": 1000000,
+    "storage": "single native page; signed coordinates; viewport-only rendering",
+    "export": "NTB; PDF and NOTE crop export unavailable"
   }
 }

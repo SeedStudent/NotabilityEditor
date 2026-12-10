@@ -71,6 +71,7 @@ class PdfRasterCache(QObject):
     def __init__(self,path,parent=None,*,supersample=False):
         super().__init__(parent)
         self.cache=OrderedDict();self.errors={};self.bytes=0;self.closed=False
+        self.protected=set()
         self.worker=PdfWorker(str(path),self,supersample=supersample)
         self.worker.rendered.connect(self._received)
 
@@ -80,8 +81,13 @@ class PdfRasterCache(QObject):
         if key in self.errors:raise ValueError(self.errors[key])
         return image
 
-    def request(self,keys):
+    def request(self,keys,*,protected=()):
         if self.closed:return
+        # A middle PDF page requests itself plus its two neighbours. At the
+        # maximum bounded raster size, three pages cannot all fit in BUDGET.
+        # Keep visible pages pinned so prefetch cannot evict the page being
+        # annotated and immediately request/render it again on every stroke.
+        self.protected=set(protected)
         missing=[key for key in dict.fromkeys(keys) if key not in self.cache and key not in self.errors]
         self.worker.replace_jobs(missing)
         if missing and not self.worker.isRunning():self.worker.start()
@@ -104,9 +110,11 @@ class PdfRasterCache(QObject):
             if previous is not None:self.bytes-=previous.sizeInBytes()
             self.cache[key]=image;self.bytes+=image.sizeInBytes()
             while self.bytes>self.BUDGET and len(self.cache)>1:
-                _,old=self.cache.popitem(last=False);self.bytes-=old.sizeInBytes()
+                expired=next((key for key in self.cache if key not in self.protected),None)
+                if expired is None:break
+                old=self.cache.pop(expired);self.bytes-=old.sizeInBytes()
         self.ready.emit(key)
 
     def close(self,*_):
         if self.closed:return
-        self.closed=True;self.worker.stop();self.cache.clear();self.bytes=0
+        self.closed=True;self.worker.stop();self.cache.clear();self.protected.clear();self.bytes=0

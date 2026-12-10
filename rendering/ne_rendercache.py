@@ -18,6 +18,7 @@ class ContentCache:
         self.image_drag=ImageDragLayers()
         self.incremental_hits=0
         self.epoch=0
+        self.ink_states={}
 
     def key_for(self,c,page,target,dpr=1.):
         core=c.edits.core if hasattr(c.edits,'core') else c.edits
@@ -32,7 +33,63 @@ class ContentCache:
         if cost+self.image_drag.bytes>self.BUDGET:return
         self.entries[key]=pair;self.bytes+=cost
         while self.bytes+self.image_drag.bytes>self.BUDGET:
-            _,old=self.entries.popitem(last=False);self.bytes-=sum(i.sizeInBytes() for i in old)
+            old_key,old=self.entries.popitem(last=False);self.bytes-=sum(i.sizeInBytes() for i in old)
+            self.ink_states.pop(old_key,None)
+
+    def _repair_erase(self,c,key,core):
+        """Repaint the changed native region over the same raster sampling."""
+        page=key[0]
+        source=c.edits.page_key(page) if hasattr(c.edits,'page_key') else page
+        if c.spill_ink.get(source):return None
+        for old_key in reversed(self.entries):
+            if old_key[:3]!=key[:3] or old_key[5:]!=key[5:]:continue
+            cursor=old_key[4]
+            if cursor>=core.cursor or (core.history[cursor-1][0] if cursor else None)!=old_key[3]:continue
+            added=core.history[cursor:core.cursor]
+            if not all(op['kind']=='erase' and op['page']==source for _,op in added):continue
+            previous=self.ink_states.get(old_key)
+            if previous is None:continue
+            if not c.show_ink:return self.entries[old_key]
+            current=core.state(source)[0]
+            old_ids={id(s) for s in previous};new_ids={id(s) for s in current}
+            changed=[s for s in previous if id(s) not in new_ids]
+            changed.extend(s for s in current if id(s) not in old_ids)
+            native=QRectF()
+            for stroke in changed:
+                x0,y0,x1,y1=stroke.bounds;pad=max(2.,stroke.width*2)
+                box=QRectF(x0-pad,y0-pad,x1-x0+2*pad,y1-y0+2*pad)
+                native=box if native.isEmpty() else native.united(box)
+            nw,nh=c.editPageSize(page)
+            sx,sy=key[1]/nw,key[2]/nh
+            damage=QRectF(native.x()*sx,native.y()*sy,native.width()*sx,native.height()*sy)
+            damage=damage.adjusted(-3,-3,3,3).toAlignedRect().intersected(
+                self.entries[old_key][0].rect())
+            visible=QRectF(damage.x()/sx,damage.y()/sy,damage.width()/sx,damage.height()/sy)
+            records=[]
+            for entry in scene(c,page,include_ink=True,static=True):
+                if entry[2]=='stroke':
+                    stroke=entry[3];x0,y0,x1,y1=stroke.bounds;pad=max(2.,stroke.width*2)
+                    if not visible.intersects(QRectF(x0-pad,y0-pad,x1-x0+2*pad,y1-y0+2*pad)):continue
+                records.append(entry)
+            pair=[image.copy() for image in self.entries[old_key]]
+            boundary=key[7]
+            target=QRectF(pair[0].rect())
+            for before,image in ((True,pair[0]),(False,pair[1])):
+                painter=QPainter(image)
+                try:
+                    painter.setClipRect(damage)
+                    painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+                    painter.fillRect(damage,Qt.GlobalColor.transparent)
+                    painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+                    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform,True)
+                    if before:c.paintInsertedImages(painter,page,target,front=False)
+                    entries=[e for e in records if ((e[0],e[1])<=boundary)==before]
+                    paint_native_scene(c,painter,page,target,entries=entries,reveal_tape=c.tape_revealed)
+                    if not before:c.paintInsertedImages(painter,page,target,front=True)
+                finally:painter.end()
+            self.incremental_hits+=1
+            return pair
+        return None
 
     def _append_draws(self,c,key,core):
         """Composite new ink over stable layers, including completed gestures."""
@@ -88,6 +145,7 @@ class ContentCache:
     def clear(self):
         self.epoch+=1
         self.entries.clear();self.bytes=0
+        self.ink_states.clear()
         self.image_drag.clear()
         self.live.clear_raster()
 
@@ -96,6 +154,7 @@ class ContentCache:
         for key in list(self.entries):
             if key[0] in pages:
                 old=self.entries.pop(key);self.bytes-=sum(i.sizeInBytes() for i in old)
+                self.ink_states.pop(key,None)
 
     def paint(self,c,painter,page,target,dpr=1.):
         core=c.edits.core if hasattr(c.edits,'core') else c.edits
@@ -106,14 +165,19 @@ class ContentCache:
         image_gesture=getattr(c,'_image_drag',None) or getattr(c,'_image_resize_drag',None)
         if image_gesture and self.image_drag.paint(c,painter,page,target,dpr,self.BUDGET):
             while self.entries and self.bytes+self.image_drag.bytes>self.BUDGET:
-                _,old=self.entries.popitem(last=False);self.bytes-=sum(i.sizeInBytes() for i in old)
+                old_key,old=self.entries.popitem(last=False);self.bytes-=sum(i.sizeInBytes() for i in old)
+                self.ink_states.pop(old_key,None)
             return
         # Erasing must use the same raster dimensions and image sampling as
         # the resting page. Painting directly to the viewport changes the
         # downsampling of slide images at large zoom/high DPI. Render mutable
         # content into a transient pair; never cache an unfinished erasure.
-        erasing=bool((active and op['kind']=='erase') or source in core.erasing_pages)
-        if not erasing and ((active and op['kind']!='draw') or c.selectionMovingOnPage(page)):
+        deferred_erase=bool(active and op and op['kind']=='erase'
+                            and op.get('_deferred_erase'))
+        erasing=bool((active and op['kind']=='erase' and not deferred_erase)
+                     or source in core.erasing_pages)
+        if not erasing and ((active and op['kind'] not in ('draw','erase')) or
+                            c.selectionMovingOnPage(page)):
             paint_content(c,painter,page,target,include_ink=c.show_ink,reveal_tape=c.tape_revealed);return
         # Pens and highlighters share the same top insertion boundary. A
         # behind-content highlighter cache would cover its live path with images.
@@ -124,6 +188,7 @@ class ContentCache:
         if pair is None:
             self.misses+=1
             if not erasing:pair=self._append_draws(c,key,core)
+            if not erasing and pair is None:pair=self._repair_erase(c,key,core)
         if pair is None:
             entries=scene(c,page,include_ink=c.show_ink,static=not erasing)
             back=[e for e in entries if (e[0],e[1])<=boundary]
@@ -146,11 +211,22 @@ class ContentCache:
                 and getattr(c,'_continuous_draw',None) is None and getattr(c,'page_warmup',None) is None):
             c.edits.state(page)
         if not erasing:
-            if key not in self.entries:self.store(key,pair)
+            if key not in self.entries:
+                self.store(key,pair)
+                if key in self.entries and source in core.edited_pages():
+                    self.ink_states[key]=tuple(core.state(source)[0])
             else:self.hits+=1
             if key in self.entries:self.entries.move_to_end(key)
-        painter.drawImage(target,pair[0])
-        if active and op['kind']=='draw' and c.show_ink:
+        back=pair[0]
+        shape_preview=bool(active and op['kind']=='draw' and c.show_ink and op.get('_shape_paths'))
+        if shape_preview:
+            from editing.ne_shape_tools import paint_shape_preview
+            back=back.copy();raster=QPainter(back)
+            try:
+                paint_shape_preview(c,raster,page,QRectF(back.rect()))
+            finally:raster.end()
+        painter.drawImage(target,back)
+        if active and op['kind']=='draw' and c.show_ink and not shape_preview:
             nw,nh=c.editPageSize(page)
             painter.save()
             try:

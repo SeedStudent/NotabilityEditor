@@ -9,6 +9,7 @@ import math
 import struct
 import formats.ne_ntb as n
 from images.ne_image_resize import has_original_aspect
+from formats.ne_whiteboard import layout_mode, WHITEBOARD, valid_native_image_rect
 
 
 class NativeImageGeometryError(ValueError):
@@ -110,6 +111,7 @@ def patch_image_rectangles(bundle:bytes,changes:dict)->bytes:
     root=n.table_at(buf,buf.u32(0)) if buf.valid(0,4) else None
     if root is None:raise NativeImageGeometryError('NTB 事件根表无效')
     events=n.table_vector(buf,root,6)
+    whiteboard=layout_mode(bundle)==WHITEBOARD
     state=n.native_image_event_state(events,buf)
     changed=bytearray(bundle)
     matched=set()
@@ -137,7 +139,7 @@ def patch_image_rectangles(bundle:bytes,changes:dict)->bytes:
         # must not write non-uniform native image scaling to the noteBundle.
         if not has_original_aspect(original[2],original[3],w,h):
             raise NativeImageGeometryError('图片缩放必须保持原始宽高比例，不能拉伸变形')
-        if not (0<=x<=100000 and 0<=y<=100000 and 0.1<=w<=100000 and 0.1<=h<=100000):
+        if not valid_native_image_rect(x,y,w,h,whiteboard=whiteboard):
             raise NativeImageGeometryError('图片坐标或尺寸超出安全范围')
         base_xy,base_size,old_scale,origin_pos,size_pos,native_scale_pos=_image_geometry(buf,event)
         point_pos=info['position'][1] if 'position' in info else origin_pos
